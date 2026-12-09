@@ -1,0 +1,258 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and attach artifacts for (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Validate release tag & metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - name: Resolve and validate release tag
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.resolve.outputs.tag }}
+
+      - name: Verify Cargo.toml version matches tag
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          CARGO_VERSION=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
+          if [ "$CARGO_VERSION" != "$EXPECTED_VERSION" ]; then
+            echo "Version mismatch for tag v$EXPECTED_VERSION: Cargo.toml=$CARGO_VERSION" >&2
+            exit 1
+          fi
+
+  build:
+    name: Build & Package (${{ matrix.name }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS Apple Silicon
+            os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - name: Windows x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - name: Linux x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - name: Linux ARM64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.prepare.outputs.tag }}
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify before packaging
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Smoke test and package (Unix)
+        if: ${{ matrix.archive == 'tar.gz' }}
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          BIN="$PWD/target/release/repo-observatory-remote"
+          "$BIN" --version
+          printf '%s\n%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"release","version":"1.0"}}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+            | "$BIN" mcp > /tmp/mcp-release.jsonl
+          python3 -c '
+          import json
+          with open("/tmp/mcp-release.jsonl", "r", encoding="utf-8") as fh:
+              lines = [json.loads(line) for line in fh if line.strip()]
+          assert len(lines) == 2
+          assert len(lines[1]["result"]["tools"]) == 6
+          '
+
+          OUT_DIR="$PWD/release-artifacts-${TARGET}"
+          STAGE="$RUNNER_TEMP/stage-${TARGET}"
+          PKG_DIR="repo-observatory-remote-${VERSION}-${TARGET}"
+          rm -rf "$OUT_DIR" "$STAGE"
+          mkdir -p "$OUT_DIR" "$STAGE/$PKG_DIR"
+          cp "$BIN" "$STAGE/$PKG_DIR/repo-observatory-remote"
+          chmod 0755 "$STAGE/$PKG_DIR/repo-observatory-remote"
+          cp LICENSE README.md "$STAGE/$PKG_DIR/"
+          tar -C "$STAGE" -czf "$OUT_DIR/${PKG_DIR}.tar.gz" "$PKG_DIR"
+          ls -lh "$OUT_DIR"
+
+      - name: Smoke test and package (Windows)
+        if: ${{ matrix.archive == 'zip' }}
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = Join-Path $PWD "target\release\repo-observatory-remote.exe"
+          & $bin --version
+          if ($LASTEXITCODE -ne 0) { throw "--version failed" }
+
+          $mcpInput = @(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"release-win","version":"1.0"}}}'
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+          ) -join "`n"
+          $mcpOut = $mcpInput | & $bin mcp
+          if ($LASTEXITCODE -ne 0) { throw "mcp smoke test failed" }
+          $lines = @($mcpOut | Where-Object { $_.Trim() -ne "" } | ForEach-Object { $_ | ConvertFrom-Json })
+          if ($lines.Count -ne 2 -or $lines[1].result.tools.Count -ne 6) { throw "Unexpected MCP tools output" }
+
+          $outDir = Join-Path $PWD "release-artifacts-$($env:TARGET)"
+          $stage = Join-Path $env:RUNNER_TEMP "stage-$($env:TARGET)"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $outDir, $stage
+          New-Item -ItemType Directory -Force -Path $outDir, $stage | Out-Null
+
+          Copy-Item $bin $stage
+          Copy-Item "LICENSE", "README.md" $stage
+          $zipName = "repo-observatory-remote-$($env:VERSION)-$($env:TARGET).zip"
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath (Join-Path $outDir $zipName) -Force
+          Get-ChildItem $outDir
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: release-artifacts-${{ matrix.target }}/*
+          retention-days: 1
+
+  publish-release:
+    name: Attest & Publish GitHub Release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-artifacts
+
+      - name: Verify expected artifacts and generate SHA256SUMS
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd release-artifacts
+          EXPECTED=(
+            "repo-observatory-remote-${VERSION}-aarch64-apple-darwin.tar.gz"
+            "repo-observatory-remote-${VERSION}-x86_64-pc-windows-msvc.zip"
+            "repo-observatory-remote-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+            "repo-observatory-remote-${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+          )
+          for file in "${EXPECTED[@]}"; do
+            if [ ! -f "$file" ]; then
+              echo "Missing expected release artifact: $file" >&2
+              exit 1
+            fi
+          done
+          LC_ALL=C sha256sum "${EXPECTED[@]}" > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-artifacts/*.tar.gz
+            release-artifacts/*.zip
+
+      - name: Upload assets to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ASSETS=(release-artifacts/*)
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "No release assets found" >&2
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --repo "$REPO" --clobber
+          else
+            PRERELEASE_FLAG=()
+            if [[ "$TAG" == *-* ]]; then
+              PRERELEASE_FLAG=(--prerelease)
+            fi
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --repo "$REPO" \
+              --title "repo-observatory-remote $TAG" \
+              --generate-notes \
+              ${PRERELEASE_FLAG[@]+"${PRERELEASE_FLAG[@]}"}
+          fi

@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS Apple Silicon
+            os: macos-latest
+            unix: true
+            check_fmt: false
+          - name: Windows x64
+            os: windows-latest
+            unix: false
+            check_fmt: false
+          - name: Linux x64
+            os: ubuntu-latest
+            unix: true
+            check_fmt: true
+          - name: Linux ARM64
+            os: ubuntu-24.04-arm
+            unix: true
+            check_fmt: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        if: ${{ matrix.check_fmt }}
+        run: cargo fmt --check
+
+      - name: Clippy strict check
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit and integration tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Smoke test CLI and MCP stdio handshake (Unix)
+        if: ${{ matrix.unix }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./bin/repo-observatory-remote --version
+          TMP_DATA="$(mktemp -d)"
+          ./bin/repo-observatory-remote hosts --root "$(dirname "$PWD")" --data-dir "$TMP_DATA" --json > "$TMP_DATA/hosts.json"
+          printf '%s\n%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ci","version":"1.0"}}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+            | ./bin/repo-observatory-remote mcp --data-dir "$TMP_DATA" > "$TMP_DATA/mcp.jsonl"
+          python3 -c '
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              hosts = json.load(fh)
+          assert hosts["totalRepositories"] >= 1, hosts
+          with open(sys.argv[2], "r", encoding="utf-8") as fh:
+              lines = [json.loads(line) for line in fh if line.strip()]
+          assert len(lines) == 2, f"Expected 2 responses, got {len(lines)}"
+          tools = [t["name"] for t in lines[1]["result"]["tools"]]
+          assert len(tools) == 6, f"Expected 6 MCP tools, got {tools}"
+          ' "$TMP_DATA/hosts.json" "$TMP_DATA/mcp.jsonl"
+
+      - name: Smoke test CLI and MCP stdio handshake (Windows)
+        if: ${{ !matrix.unix }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cli = Join-Path $PWD "target\release\repo-observatory-remote.exe"
+          & $cli --version
+          if ($LASTEXITCODE -ne 0) { throw "--version failed with exit code $LASTEXITCODE" }
+
+          $tmpData = Join-Path $env:RUNNER_TEMP "ro-remote-ci"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpData
+          New-Item -ItemType Directory -Force -Path $tmpData | Out-Null
+
+          $parent = Split-Path -Parent $PWD
+          $hostsJson = & $cli hosts --root $parent --data-dir $tmpData --json
+          if ($LASTEXITCODE -ne 0) { throw "hosts failed with exit code $LASTEXITCODE" }
+          $hosts = $hostsJson | ConvertFrom-Json
+          if ($hosts.totalRepositories -lt 1) { throw "Expected >= 1 repo, got $($hosts.totalRepositories)" }
+
+          $mcpInput = @(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ci-win","version":"1.0"}}}'
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+          ) -join "`n"
+          $mcpOut = $mcpInput | & $cli mcp --data-dir $tmpData
+          if ($LASTEXITCODE -ne 0) { throw "mcp failed with exit code $LASTEXITCODE" }
+          $lines = @($mcpOut | Where-Object { $_.Trim() -ne "" } | ForEach-Object { $_ | ConvertFrom-Json })
+          if ($lines.Count -ne 2) { throw "Expected 2 MCP responses, got $($lines.Count)" }
+          if ($lines[1].result.tools.Count -ne 6) { throw "Expected 6 MCP tools, got $($lines[1].result.tools.Count)" }

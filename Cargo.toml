@@ -1,0 +1,27 @@
+[package]
+name = "repo-observatory-remote"
+version = "0.1.0"
+description = "Decoupled online companion for Repo Observatory: Git remote probing, targeted fetch, and read-only GitLab/GitHub forge intelligence"
+authors = ["Durlecode"]
+license = "MIT"
+edition = "2021"
+rust-version = "1.80"
+
+[lib]
+name = "repo_observatory_remote"
+path = "src/lib.rs"
+
+[[bin]]
+name = "repo-observatory-remote"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "gzip", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process", "io-util", "fs", "net"] }
+
+[dev-dependencies]
+tempfile = "3"

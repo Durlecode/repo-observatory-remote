@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+
+script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd)
+repo_dir=$(CDPATH= cd "$script_dir/.." && pwd)
+repo_binary="$repo_dir/target/release/repo-observatory-remote"
+
+if [ -n "${REPO_OBSERVATORY_REMOTE_BIN:-}" ]; then
+  override=$REPO_OBSERVATORY_REMOTE_BIN
+  case $override in
+    /*) ;;
+    *) override="./$override" ;;
+  esac
+  if [ -f "$override" ] && [ -x "$override" ]; then
+    exec "$override" "$@"
+  fi
+fi
+if [ -f "$repo_binary" ] && [ -x "$repo_binary" ]; then
+  exec "$repo_binary" "$@"
+fi
+
+printf '%s\n' "repo-observatory-remote was not found at target/release." >&2
+printf '%s\n' "Run \"cargo build --release\" to build the binary, or set REPO_OBSERVATORY_REMOTE_BIN to an executable file." >&2
+exit 1
