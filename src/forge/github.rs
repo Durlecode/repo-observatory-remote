@@ -130,6 +130,11 @@ async fn fetch_github_graphql_chunk(
         updatedAt
         url
         author {{ login }}
+        reviewThreads(first: 25) {{
+          nodes {{
+            isResolved
+          }}
+        }}
         commits(last: 1) {{
           nodes {{
             commit {{
@@ -279,6 +284,14 @@ async fn fetch_github_graphql_chunk(
                             .and_then(|n| n.commit.status_check_rollup)
                             .map(|r| map_github_ci(&r.state))
                             .unwrap_or(CiState::None);
+                        let unresolved_discussions = pr.review_threads.map(|rt| {
+                            rt.nodes.into_iter().filter(|t| !t.is_resolved).count() as u64
+                        });
+                        let is_current_branch = target
+                            .current_branch
+                            .as_deref()
+                            .is_some_and(|b| b == pr.head_ref_name);
+                        let is_agent_branch = pr.head_ref_name.starts_with("agent/");
                         OpenMergeRequest {
                             number: pr.number,
                             title: truncate_subject(&pr.title),
@@ -289,7 +302,9 @@ async fn fetch_github_graphql_chunk(
                             review_state: map_github_review(pr.review_decision.as_deref()),
                             has_conflicts: pr.mergeable.as_deref() == Some("CONFLICTING"),
                             ci_status,
-                            unresolved_discussions: None,
+                            unresolved_discussions,
+                            is_current_branch,
+                            is_agent_branch,
                             updated_at: pr.updated_at,
                             url: pr.url,
                         }
@@ -440,7 +455,15 @@ struct GhPr {
     updated_at: Option<String>,
     url: Option<String>,
     author: Option<GhLogin>,
+    review_threads: Option<GhNodes<GhReviewThread>>,
     commits: Option<GhNodes<GhPrCommitWrapper>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhReviewThread {
+    #[serde(default)]
+    is_resolved: bool,
 }
 
 #[derive(Deserialize)]

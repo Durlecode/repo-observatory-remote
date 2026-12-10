@@ -44,12 +44,13 @@ async fn mcp_handles_initialize_tools_list_batch_and_strict_validation() {
     assert_eq!(batch.len(), 2);
     assert_eq!(batch[0]["id"], 2);
     let tools = batch[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
         vec![
             "remote_hosts",
+            "remote_doctor",
             "remote_status",
             "remote_probe",
             "remote_sync",
@@ -93,4 +94,21 @@ async fn mcp_remote_hosts_and_status_return_structured_content() {
         responses[0]["result"]["structuredContent"]["totalRepositories"],
         0
     );
+
+    // Reject conflicting smart=true + non-zero minAgeSeconds with -32602
+    let bad_refresh = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "r-bad",
+        "method": "tools/call",
+        "params": {
+            "name": "remote_refresh",
+            "arguments": {
+                "root": workspace.to_str().unwrap(),
+                "smart": true,
+                "minAgeSeconds": 60
+            }
+        }
+    });
+    let err_responses = exchange(&format!("{bad_refresh}\n"), &data_dir).await;
+    assert_eq!(err_responses[0]["error"]["code"], -32602);
 }

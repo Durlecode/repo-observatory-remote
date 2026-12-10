@@ -2,6 +2,7 @@ pub mod auth;
 pub mod cache;
 pub mod contracts;
 pub mod discovery;
+pub mod doctor;
 pub mod engine;
 pub mod error;
 pub mod forge;

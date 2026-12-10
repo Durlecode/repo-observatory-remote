@@ -2,12 +2,18 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use repo_observatory_remote::cache::load_remote_config;
-use repo_observatory_remote::contracts::{CiState, FetchStatus, HostStatus};
+use repo_observatory_remote::cache::{
+    load_remote_config, remove_host_config, upsert_host_config, HostMutationReport,
+};
+use repo_observatory_remote::contracts::{
+    AuthSource, CiState, FetchStatus, ForgeProvider, HostAuthConfig, HostConfig, HostStatus,
+};
 use repo_observatory_remote::discovery::{discover_workspace, resolve_data_dir, TargetFilter};
+use repo_observatory_remote::doctor::{run_doctor, CheckOutcome, DoctorReport, DoctorStatus};
 use repo_observatory_remote::engine::{
     list_hosts, parse_duration_spec, read_status, run_fetch, run_probe, run_refresh, run_sync,
-    FetchReport, HostsReport, ProbeReport, RefreshReport, StatusReport, SyncReport,
+    FetchReport, HostsReport, ProbeReport, RefreshPolicy, RefreshReport, StatusFilter,
+    StatusReport, SyncReport,
 };
 use repo_observatory_remote::error::AppError;
 use repo_observatory_remote::mcp::serve_stdio;
@@ -30,6 +36,18 @@ enum CommandAction {
     Help,
     Version,
     Hosts(CommonOpts),
+    HostsAdd {
+        data_dir: Option<PathBuf>,
+        json: bool,
+        host: String,
+        config: HostConfig,
+    },
+    HostsRemove {
+        data_dir: Option<PathBuf>,
+        json: bool,
+        host: String,
+    },
+    HostsDoctor(CommonOpts),
     Probe(CommonOpts),
     Fetch {
         common: CommonOpts,
@@ -38,14 +56,12 @@ enum CommandAction {
     Sync(CommonOpts),
     Refresh {
         common: CommonOpts,
-        min_age: Duration,
+        policy: RefreshPolicy,
         fetch_drifted: bool,
     },
     Status {
         common: CommonOpts,
-        only_drifted: bool,
-        only_open_mrs: bool,
-        only_ci_failed: bool,
+        filter: StatusFilter,
     },
     Mcp {
         data_dir: Option<PathBuf>,
@@ -93,6 +109,52 @@ async fn execute(action: CommandAction) -> Result<(), AppError> {
             }
             Ok(())
         }
+        CommandAction::HostsAdd {
+            data_dir,
+            json,
+            host,
+            config,
+        } => {
+            let resolved_dir = resolve_data_dir(data_dir.as_deref())?;
+            let report = upsert_host_config(&resolved_dir, &host, config)?;
+            if json {
+                print_json(&report)?;
+            } else {
+                print_host_mutation_human(&report);
+            }
+            Ok(())
+        }
+        CommandAction::HostsRemove {
+            data_dir,
+            json,
+            host,
+        } => {
+            let resolved_dir = resolve_data_dir(data_dir.as_deref())?;
+            let report = remove_host_config(&resolved_dir, &host)?;
+            if json {
+                print_json(&report)?;
+            } else {
+                print_host_mutation_human(&report);
+            }
+            Ok(())
+        }
+        CommandAction::HostsDoctor(common) => {
+            let data_dir = resolve_data_dir(common.data_dir.as_deref())?;
+            let cfg = load_remote_config(&data_dir)?;
+            let filter = TargetFilter {
+                repo: common.repo.clone(),
+                group: common.group.clone(),
+                pinned_only: common.pinned_only,
+                host: common.host.clone(),
+            };
+            let report = run_doctor(&data_dir, common.root.as_deref(), &cfg, &filter).await?;
+            if common.json {
+                print_json(&report)?;
+            } else {
+                print_doctor_human(&report);
+            }
+            Ok(())
+        }
         CommandAction::Probe(common) => {
             let (ctx, cfg) = build_context(&common)?;
             let report = run_probe(&ctx, &cfg, !common.no_cache).await?;
@@ -128,11 +190,11 @@ async fn execute(action: CommandAction) -> Result<(), AppError> {
         }
         CommandAction::Refresh {
             common,
-            min_age,
+            policy,
             fetch_drifted,
         } => {
             let (ctx, cfg) = build_context(&common)?;
-            let report = run_refresh(&ctx, &cfg, min_age, fetch_drifted, !common.no_cache).await?;
+            let report = run_refresh(&ctx, &cfg, policy, fetch_drifted, !common.no_cache).await?;
             if common.json {
                 print_json(&report)?;
             } else {
@@ -140,14 +202,9 @@ async fn execute(action: CommandAction) -> Result<(), AppError> {
             }
             Ok(())
         }
-        CommandAction::Status {
-            common,
-            only_drifted,
-            only_open_mrs,
-            only_ci_failed,
-        } => {
+        CommandAction::Status { common, filter } => {
             let (ctx, _cfg) = build_context(&common)?;
-            let report = read_status(&ctx, only_drifted, only_open_mrs, only_ci_failed);
+            let report = read_status(&ctx, &filter);
             if common.json {
                 print_json(&report)?;
             } else {
@@ -212,12 +269,158 @@ fn parse_args(args: &[String]) -> Result<CommandAction, AppError> {
         return Ok(CommandAction::Mcp { data_dir });
     }
 
+    if sub == "hosts" {
+        if let Some(sub_action) = rest.first().map(String::as_str) {
+            match sub_action {
+                "add" => return parse_hosts_add(&rest[1..]),
+                "remove" | "rm" => return parse_hosts_remove(&rest[1..]),
+                "doctor" => return parse_common_subcommand("hosts doctor", &rest[1..]),
+                _ => {}
+            }
+        }
+    }
+
+    parse_common_subcommand(sub, rest)
+}
+
+fn parse_hosts_add(args: &[String]) -> Result<CommandAction, AppError> {
+    let mut host: Option<String> = None;
+    let mut provider: Option<ForgeProvider> = None;
+    let mut api_url: Option<String> = None;
+    let mut auth_source: Option<AuthSource> = None;
+    let mut env_var: Option<String> = None;
+    let mut max_concurrency: Option<usize> = None;
+    let mut timeout_secs: Option<u64> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-h" | "--help" => return Ok(CommandAction::Help),
+            "--provider" => {
+                let raw = next_value(args, &mut i, "--provider")?;
+                provider = Some(parse_provider(&raw)?);
+            }
+            "--api-url" => {
+                api_url = Some(next_value(args, &mut i, "--api-url")?);
+            }
+            "--auth" => {
+                let raw = next_value(args, &mut i, "--auth")?;
+                auth_source = Some(parse_auth_source(&raw)?);
+            }
+            "--env-var" => {
+                env_var = Some(next_value(args, &mut i, "--env-var")?);
+            }
+            "--concurrency" => {
+                let raw = next_value(args, &mut i, "--concurrency")?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| AppError::Usage(format!("Invalid --concurrency value '{raw}'")))?;
+                max_concurrency = Some(parsed);
+            }
+            "--timeout" => {
+                let raw = next_value(args, &mut i, "--timeout")?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|_| AppError::Usage(format!("Invalid --timeout value '{raw}'")))?;
+                timeout_secs = Some(parsed);
+            }
+            "--data-dir" => {
+                data_dir = Some(PathBuf::from(next_value(args, &mut i, "--data-dir")?));
+            }
+            "--json" => json = true,
+            other if !other.starts_with('-') && host.is_none() => {
+                host = Some(other.to_string());
+            }
+            other => {
+                return Err(AppError::Usage(format!(
+                    "Unknown argument '{other}' for 'hosts add'"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let Some(host) = host else {
+        return Err(AppError::Usage(
+            "Missing <HOST> for 'hosts add' (e.g. `hosts add gitlab.intra.local --provider gitlab`)"
+                .into(),
+        ));
+    };
+    let Some(provider) = provider else {
+        return Err(AppError::Usage(
+            "Missing required --provider <gitlab|github|git> for 'hosts add'".into(),
+        ));
+    };
+
+    let auth = if auth_source.is_some() || env_var.is_some() {
+        Some(HostAuthConfig {
+            source: auth_source.unwrap_or(AuthSource::Auto),
+            env_var,
+        })
+    } else {
+        None
+    };
+
+    Ok(CommandAction::HostsAdd {
+        data_dir,
+        json,
+        host,
+        config: HostConfig {
+            provider: Some(provider),
+            api_url,
+            auth,
+            max_concurrency,
+            timeout_secs,
+        },
+    })
+}
+
+fn parse_hosts_remove(args: &[String]) -> Result<CommandAction, AppError> {
+    let mut host: Option<String> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-h" | "--help" => return Ok(CommandAction::Help),
+            "--data-dir" => {
+                data_dir = Some(PathBuf::from(next_value(args, &mut i, "--data-dir")?));
+            }
+            "--json" => json = true,
+            other if !other.starts_with('-') && host.is_none() => {
+                host = Some(other.to_string());
+            }
+            other => {
+                return Err(AppError::Usage(format!(
+                    "Unknown argument '{other}' for 'hosts remove'"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let Some(host) = host else {
+        return Err(AppError::Usage("Missing <HOST> for 'hosts remove'".into()));
+    };
+
+    Ok(CommandAction::HostsRemove {
+        data_dir,
+        json,
+        host,
+    })
+}
+
+fn parse_common_subcommand(sub: &str, rest: &[String]) -> Result<CommandAction, AppError> {
     let mut common = CommonOpts::default();
     let mut drifted_only = false;
-    let mut only_drifted = false;
-    let mut only_open_mrs = false;
-    let mut only_ci_failed = false;
-    let mut min_age = Duration::from_secs(0);
+    let mut status_filter = StatusFilter::default();
+    let mut min_age: Option<Duration> = None;
+    let mut smart = false;
     let mut fetch_drifted = false;
 
     let mut i = 0;
@@ -245,7 +448,7 @@ fn parse_args(args: &[String]) -> Result<CommandAction, AppError> {
             "--no-cache" => common.no_cache = true,
             "--drifted" => match sub {
                 "fetch" => drifted_only = true,
-                "status" => only_drifted = true,
+                "status" => status_filter.only_drifted = true,
                 _ => {
                     return Err(AppError::Usage(format!(
                         "--drifted is not valid for '{sub}'"
@@ -254,14 +457,28 @@ fn parse_args(args: &[String]) -> Result<CommandAction, AppError> {
             },
             "--open-mrs" | "--open-prs" => {
                 if sub == "status" {
-                    only_open_mrs = true;
+                    status_filter.only_open_mrs = true;
                 } else {
                     return Err(AppError::Usage(format!("{arg} is only valid for 'status'")));
                 }
             }
             "--ci-failed" => {
                 if sub == "status" {
-                    only_ci_failed = true;
+                    status_filter.only_ci_failed = true;
+                } else {
+                    return Err(AppError::Usage(format!("{arg} is only valid for 'status'")));
+                }
+            }
+            "--unresolved" => {
+                if sub == "status" {
+                    status_filter.only_unresolved = true;
+                } else {
+                    return Err(AppError::Usage(format!("{arg} is only valid for 'status'")));
+                }
+            }
+            "--current-branch-mr" | "--current-mr" => {
+                if sub == "status" {
+                    status_filter.only_current_branch_mr = true;
                 } else {
                     return Err(AppError::Usage(format!("{arg} is only valid for 'status'")));
                 }
@@ -269,10 +486,19 @@ fn parse_args(args: &[String]) -> Result<CommandAction, AppError> {
             "--min-age" => {
                 if sub == "refresh" {
                     let raw = next_value(rest, &mut i, "--min-age")?;
-                    min_age = parse_duration_spec(&raw)?;
+                    min_age = Some(parse_duration_spec(&raw)?);
                 } else {
                     return Err(AppError::Usage(
                         "--min-age is only valid for 'refresh'".into(),
+                    ));
+                }
+            }
+            "--smart" => {
+                if sub == "refresh" {
+                    smart = true;
+                } else {
+                    return Err(AppError::Usage(
+                        "--smart is only valid for 'refresh'".into(),
                     ));
                 }
             }
@@ -297,24 +523,59 @@ fn parse_args(args: &[String]) -> Result<CommandAction, AppError> {
 
     match sub {
         "hosts" => Ok(CommandAction::Hosts(common)),
+        "hosts doctor" => Ok(CommandAction::HostsDoctor(common)),
         "probe" => Ok(CommandAction::Probe(common)),
         "fetch" => Ok(CommandAction::Fetch {
             common,
             drifted_only,
         }),
         "sync" => Ok(CommandAction::Sync(common)),
-        "refresh" => Ok(CommandAction::Refresh {
-            common,
-            min_age,
-            fetch_drifted,
-        }),
+        "refresh" => {
+            if smart && min_age.is_some() {
+                return Err(AppError::Usage(
+                    "Cannot combine --smart with --min-age".into(),
+                ));
+            }
+            let policy = if smart {
+                RefreshPolicy::Smart
+            } else {
+                RefreshPolicy::Fixed(min_age.unwrap_or_else(|| Duration::from_secs(0)))
+            };
+            Ok(CommandAction::Refresh {
+                common,
+                policy,
+                fetch_drifted,
+            })
+        }
         "status" => Ok(CommandAction::Status {
             common,
-            only_drifted,
-            only_open_mrs,
-            only_ci_failed,
+            filter: status_filter,
         }),
         other => Err(AppError::Usage(format!("Unknown subcommand '{other}'"))),
+    }
+}
+
+fn parse_provider(raw: &str) -> Result<ForgeProvider, AppError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "gitlab" => Ok(ForgeProvider::GitLab),
+        "github" => Ok(ForgeProvider::GitHub),
+        "git" => Ok(ForgeProvider::Git),
+        _ => Err(AppError::Usage(format!(
+            "Invalid --provider '{raw}' (expected gitlab, github, or git)"
+        ))),
+    }
+}
+
+fn parse_auth_source(raw: &str) -> Result<AuthSource, AppError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(AuthSource::Auto),
+        "glab" => Ok(AuthSource::Glab),
+        "gh" => Ok(AuthSource::Gh),
+        "env" => Ok(AuthSource::Env),
+        "none" => Ok(AuthSource::None),
+        _ => Err(AppError::Usage(format!(
+            "Invalid --auth '{raw}' (expected auto, glab, gh, env, or none)"
+        ))),
     }
 }
 
@@ -345,16 +606,129 @@ fn print_hosts_human(report: &HostsReport) {
     for h in &report.hosts {
         let auth = if h.auth_available { "ready" } else { "missing" };
         let api = h.api_url.as_deref().unwrap_or("-");
+        let cfg_badge = if h.configured { " [configured]" } else { "" };
         println!(
-            "  {:<26} {:<7} {:>3} repos  auth={:<7} ({})  concurrency={}  api={}",
+            "  {:<26} {:<7} {:>3} repos  auth={:<7} ({})  concurrency={}  api={}{}",
             h.host,
             h.provider.as_str(),
             h.repo_count,
             auth,
             h.auth_source,
             h.max_concurrency,
+            api,
+            cfg_badge
+        );
+    }
+}
+
+fn print_host_mutation_human(report: &HostMutationReport) {
+    println!(
+        "Host '{}' {} in {}",
+        report.host, report.action, report.config_path
+    );
+    if let Some(ref cfg) = report.host_config {
+        if let Some(provider) = cfg.provider {
+            println!("  provider: {}", provider.as_str());
+        }
+        if let Some(ref api) = cfg.api_url {
+            println!("  apiUrl:   {api}");
+        }
+        if let Some(ref auth) = cfg.auth {
+            println!(
+                "  auth:     {:?}{}",
+                auth.source,
+                auth.env_var
+                    .as_deref()
+                    .map(|v| format!(" (env={v})"))
+                    .unwrap_or_default()
+            );
+        }
+    }
+    for warning in &report.warnings {
+        println!("  [WARN] {warning}");
+    }
+}
+
+fn print_doctor_human(report: &DoctorReport) {
+    println!(
+        "Doctor: {} host(s) | {} ok | {} warnings | {} failed",
+        report.total, report.ok, report.warnings, report.failed
+    );
+    if report.hosts.is_empty() {
+        println!("No hosts to diagnose. Add one with `repo-observatory-remote hosts add <HOST> --provider gitlab`.");
+        return;
+    }
+    println!();
+    for h in &report.hosts {
+        let badge = match h.status {
+            DoctorStatus::Ok => "OK",
+            DoctorStatus::Warning => "WARN",
+            DoctorStatus::Failed => "FAIL",
+        };
+        let api = h.api_url.as_deref().unwrap_or("-");
+        println!(
+            "  [{badge:<4}] {} ({}, {} repos)  api={}",
+            h.host,
+            h.provider.as_str(),
+            h.repo_count,
             api
         );
+        println!(
+            "         dns={:<7} ({}{})",
+            format_outcome(h.dns.status),
+            h.dns.message.as_deref().unwrap_or("-"),
+            h.dns
+                .latency_ms
+                .map(|ms| format!(", {ms}ms"))
+                .unwrap_or_default()
+        );
+        println!(
+            "         auth={:<6} ({}{})",
+            if h.auth.available { "ready" } else { "missing" },
+            h.auth.source,
+            h.auth
+                .authenticated_as
+                .as_deref()
+                .map(|u| format!(", user={u}"))
+                .unwrap_or_default()
+        );
+        println!(
+            "         tls={:<7} ({})",
+            format_outcome(h.tls.status),
+            h.tls.message.as_deref().unwrap_or("-")
+        );
+        let mut api_extras = Vec::new();
+        if let Some(ms) = h.api.latency_ms {
+            api_extras.push(format!("{ms}ms"));
+        }
+        if let Some(ref ver) = h.api.server_version {
+            api_extras.push(format!("v{ver}"));
+        }
+        if let (Some(rem), Some(lim)) = (h.api.rate_limit_remaining, h.api.rate_limit_limit) {
+            api_extras.push(format!("rate={rem}/{lim}"));
+        }
+        let extra_str = if api_extras.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", api_extras.join(", "))
+        };
+        println!(
+            "         api={:<7} ({}){extra_str}",
+            format_outcome(h.api.status),
+            h.api.message.as_deref().unwrap_or("-")
+        );
+        for hint in &h.hints {
+            println!("         hint: {hint}");
+        }
+    }
+}
+
+fn format_outcome(outcome: CheckOutcome) -> &'static str {
+    match outcome {
+        CheckOutcome::Ok => "ok",
+        CheckOutcome::Warning => "warn",
+        CheckOutcome::Failed => "failed",
+        CheckOutcome::Skipped => "skipped",
     }
 }
 
@@ -444,11 +818,12 @@ fn print_fetch_human(report: &FetchReport) {
 
 fn print_sync_human(report: &SyncReport) {
     println!(
-        "Forge sync: {} total | {} synced | {} unchanged | {} open MR/PR | {} CI failed | {} git-only | {} errors",
+        "Forge sync: {} total | {} synced | {} unchanged | {} open MR/PR ({} unresolved) | {} CI failed | {} git-only | {} errors",
         report.total,
         report.synced,
         report.not_modified,
         report.open_requests_total,
+        report.unresolved_discussions_total,
         report.ci_failed_total,
         report.skipped_non_forge,
         report.errors
@@ -481,16 +856,7 @@ fn print_sync_human(report: &SyncReport) {
                     release
                 );
                 for mr in &forge.open_requests {
-                    println!(
-                        "      !{} [{}] {} ({} -> {}) ci={:?}{}",
-                        mr.number,
-                        if mr.draft { "draft" } else { "open" },
-                        mr.title,
-                        mr.source_branch,
-                        mr.target_branch,
-                        mr.ci_status,
-                        if mr.has_conflicts { " CONFLICTS" } else { "" }
-                    );
+                    print_mr_line(mr);
                 }
             }
         } else if let Some(ref err) = r.error {
@@ -499,16 +865,66 @@ fn print_sync_human(report: &SyncReport) {
     }
 }
 
-fn print_refresh_human(report: &RefreshReport) {
+fn print_mr_line(mr: &repo_observatory_remote::contracts::OpenMergeRequest) {
+    let mut badges = Vec::new();
+    if mr.is_current_branch {
+        badges.push("CURRENT".to_string());
+    }
+    if mr.is_agent_branch {
+        badges.push("agent".to_string());
+    }
+    if mr.has_conflicts {
+        badges.push("CONFLICTS".to_string());
+    }
+    if let Some(n) = mr.unresolved_discussions.filter(|&n| n > 0) {
+        badges.push(format!("unresolved={n}"));
+    }
+    let badge_str = if badges.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", badges.join(", "))
+    };
     println!(
-        "Refresh ({} repos, min-age={}s): probe={} (skipped_fresh={}) | sync={} (skipped_fresh={})",
+        "      !{} [{}] {} ({} -> {}) ci={:?}{}",
+        mr.number,
+        if mr.draft { "draft" } else { "open" },
+        mr.title,
+        mr.source_branch,
+        mr.target_branch,
+        mr.ci_status,
+        badge_str
+    );
+}
+
+fn print_refresh_human(report: &RefreshReport) {
+    let mode = if report.smart {
+        "smart TTL".to_string()
+    } else {
+        format!("min-age={}s", report.min_age_secs)
+    };
+    println!(
+        "Refresh ({} repos, {}): probe={} (skipped_fresh={}) | sync={} (skipped_fresh={})",
         report.total,
-        report.min_age_secs,
+        mode,
         report.probe.probed,
         report.skipped_fresh_probe,
         report.sync.synced,
         report.skipped_fresh_sync
     );
+    if let Some(ref tiers) = report.tiers {
+        println!(
+            "  tiers: hot(5m)={} [p:{}/s:{}] | warm(15m)={} [p:{}/s:{}] | cold(2h)={} [p:{}/s:{}]",
+            tiers.hot.total,
+            tiers.hot.probed,
+            tiers.hot.synced,
+            tiers.warm.total,
+            tiers.warm.probed,
+            tiers.warm.synced,
+            tiers.cold.total,
+            tiers.cold.probed,
+            tiers.cold.synced
+        );
+    }
     if report.probe.total > 0 {
         print_probe_human(&report.probe);
     }
@@ -529,11 +945,14 @@ fn print_status_human(report: &StatusReport) {
         return;
     }
     println!(
-        "Cached remote status ({}): {} repos | {} drifted | {} open MR/PR | {} CI failed",
+        "Cached remote status ({}): {} repos | {} drifted | {} open MR/PR ({} current-branch, {} agent, {} unresolved) | {} CI failed",
         report.generated_at.as_deref().unwrap_or("-"),
         report.total,
         report.drifted,
         report.open_requests_total,
+        report.current_branch_requests,
+        report.agent_branch_requests,
+        report.unresolved_discussions_total,
         report.ci_failed_total
     );
     print_host_warnings(&report.hosts);
@@ -544,20 +963,46 @@ fn print_status_human(report: &StatusReport) {
             "ok"
         };
         let open = r.forge.as_ref().map(|f| f.open_requests.len()).unwrap_or(0);
+        let unresolved: u64 = r
+            .forge
+            .as_ref()
+            .map(|f| {
+                f.open_requests
+                    .iter()
+                    .filter_map(|m| m.unresolved_discussions)
+                    .sum()
+            })
+            .unwrap_or(0);
         let ci = r
             .forge
             .as_ref()
             .and_then(|f| f.default_branch_ci.as_ref())
             .map(|c| format!("{:?}", c.status).to_lowercase())
             .unwrap_or_else(|| "-".into());
+        let extra = if unresolved > 0 {
+            format!("  unresolved={unresolved}")
+        } else {
+            String::new()
+        };
         println!(
-            "  {:<28} {:<6}  probe={:<5}  open={:<2}  ci={}",
+            "  {:<28} {:<6}  probe={:<5}  open={:<2}  ci={}{}",
             r.relative_path,
             r.provider.as_str(),
             drift,
             open,
-            ci
+            ci,
+            extra
         );
+        if let Some(ref forge) = r.forge {
+            for mr in &forge.open_requests {
+                if mr.is_current_branch
+                    || mr.is_agent_branch
+                    || mr.unresolved_discussions.unwrap_or(0) > 0
+                {
+                    print_mr_line(mr);
+                }
+            }
+        }
     }
 }
 
@@ -577,7 +1022,7 @@ fn print_host_warnings(
 }
 
 fn short_usage() -> &'static str {
-    "Usage: repo-observatory-remote <hosts|probe|fetch|sync|refresh|status|mcp> [OPTIONS]\nRun `repo-observatory-remote --help` for full usage."
+    "Usage: repo-observatory-remote <hosts [add|remove|doctor]|probe|fetch|sync|refresh|status|mcp> [OPTIONS]\nRun `repo-observatory-remote --help` for full usage."
 }
 
 fn full_help() -> String {
@@ -589,13 +1034,17 @@ USAGE:
   repo-observatory-remote <COMMAND> [OPTIONS]
 
 COMMANDS:
-  hosts     List detected remote hosts, resolved providers, and auth readiness (no network)
-  probe     Run zero-write `git ls-remote` across targets to detect drifted remotes
-  fetch     Run explicit `git fetch --prune --no-auto-gc` (never mutates working tree or HEAD)
-  sync      Fetch read-only GitLab/GitHub MR/PR, CI, remote commits, and release metadata
-  refresh   Combined probe + sync (with optional --min-age TTL and --fetch-drifted)
-  status    Read cached remote-snapshot.json locally (zero network)
-  mcp       Run the JSON-RPC 2.0 MCP stdio server (stdout reserved for JSON-RPC)
+  hosts                         List detected & configured remote hosts and auth readiness (no network)
+  hosts add <HOST> --provider <gitlab|github|git> [OPTS]
+                                Add or update a host/SSH alias in remote-config.json (atomic 0600 write)
+  hosts remove <HOST>           Remove a host entry from remote-config.json
+  hosts doctor                  Diagnose DNS, OS TLS trust, auth, and GraphQL/REST health per host
+  probe                         Run zero-write `git ls-remote` across targets to detect drifted remotes
+  fetch                         Run explicit `git fetch --prune --no-auto-gc` (never mutates working tree or HEAD)
+  sync                          Fetch read-only GitLab/GitHub MR/PR, unresolved threads, CI, commits, and releases
+  refresh                       Combined probe + sync (with --min-age TTL, --smart adaptive TTL, and --fetch-drifted)
+  status                        Read cached remote-snapshot.json locally (zero network)
+  mcp                           Run the JSON-RPC 2.0 MCP stdio server (stdout reserved for JSON-RPC)
 
 COMMON OPTIONS:
   --root <DIR>       Override workspace root (defaults to Repo Observatory settings.json)
@@ -608,11 +1057,20 @@ COMMON OPTIONS:
   --json             Emit machine-readable JSON on stdout
 
 COMMAND-SPECIFIC OPTIONS:
-  fetch   --drifted                Probe first and fetch only drifted repositories
-  refresh --min-age <DURATION>     Skip repos refreshed more recently than e.g. 10m, 300s, 1h
-  refresh --fetch-drifted          Also run `git fetch --prune` on drifted repositories
-  status  --drifted                Show only drifted repositories
-  status  --open-mrs / --open-prs  Show only repositories with open merge/pull requests
-  status  --ci-failed              Show only repositories whose default-branch CI failed"
+  hosts add --provider <gitlab|github|git>  Forge provider (required)
+  hosts add --api-url <URL>                 API base URL (e.g. https://gitlab.intra.local)
+  hosts add --auth <auto|glab|gh|env|none>  Auth source override (default auto)
+  hosts add --env-var <VAR>                 Custom environment variable name for bearer token
+  hosts add --concurrency <1..32>           Per-host max concurrency
+  hosts add --timeout <3..120>              Per-host network timeout in seconds
+  fetch     --drifted                       Probe first and fetch only drifted repositories
+  refresh   --min-age <DURATION>            Skip repos refreshed more recently than e.g. 10m, 300s, 1h
+  refresh   --smart                         Adaptive 3-tier TTL (hot=5m, warm=15m, cold=2h)
+  refresh   --fetch-drifted                 Also run `git fetch --prune` on drifted repositories
+  status    --drifted                       Show only drifted repositories
+  status    --open-mrs / --open-prs         Show only repositories with open merge/pull requests
+  status    --unresolved                    Show only repositories with unresolved MR/PR discussions
+  status    --current-branch-mr             Show only repositories with an open MR/PR on the current branch
+  status    --ci-failed                     Show only repositories whose default-branch CI failed"
     )
 }

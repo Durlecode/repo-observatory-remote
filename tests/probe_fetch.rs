@@ -3,10 +3,12 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use repo_observatory_remote::cache::load_snapshot;
+use repo_observatory_remote::cache::{load_snapshot, save_snapshot_atomic};
 use repo_observatory_remote::contracts::{FetchStatus, RemoteConfig};
 use repo_observatory_remote::discovery::{discover_workspace, TargetFilter};
-use repo_observatory_remote::engine::{read_status, run_fetch, run_probe, run_refresh};
+use repo_observatory_remote::engine::{
+    read_status, run_fetch, run_probe, run_refresh, RefreshPolicy, StatusFilter,
+};
 
 fn git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
@@ -122,7 +124,13 @@ async fn probe_detects_drift_without_writing_git_and_fetch_drifted_updates_only_
 
     // Verify remote-snapshot.json exists and offline status reads it cleanly.
     assert!(load_snapshot(&data_dir).is_some());
-    let status = read_status(&ctx, true, false, false);
+    let status = read_status(
+        &ctx,
+        &StatusFilter {
+            only_drifted: true,
+            ..StatusFilter::default()
+        },
+    );
     assert!(status.snapshot_present);
     assert_eq!(status.total, 1);
     assert_eq!(status.repositories[0].name, "gamma");
@@ -132,10 +140,92 @@ async fn probe_detects_drift_without_writing_git_and_fetch_drifted_updates_only_
     );
 
     // Refresh with a 60s min-age TTL must skip all 3 freshly probed repositories (zero redundant probes).
-    let fresh_refresh = run_refresh(&ctx, &cfg, Duration::from_secs(60), false, true)
-        .await
-        .unwrap();
+    let fresh_refresh = run_refresh(
+        &ctx,
+        &cfg,
+        RefreshPolicy::Fixed(Duration::from_secs(60)),
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(fresh_refresh.total, 3);
     assert_eq!(fresh_refresh.skipped_fresh_probe, 3);
     assert_eq!(fresh_refresh.probe.probed, 0);
+}
+
+#[tokio::test]
+async fn smart_refresh_applies_tiered_ttls_for_hot_warm_and_cold_repos() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    let remotes = tmp.path().join("remotes");
+    let data_dir = tmp.path().join("appdata");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&remotes).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let (repo_hot, _) = setup_repo_with_bare_remote(&workspace, &remotes, "hot-repo");
+    let (repo_warm, _) = setup_repo_with_bare_remote(&workspace, &remotes, "warm-repo");
+    let (_repo_cold, _) = setup_repo_with_bare_remote(&workspace, &remotes, "cold-repo");
+
+    // Put warm-repo on an agent/* branch so it classifies as Warm (15m TTL).
+    git(&repo_warm, &["checkout", "-b", "agent/smart-test"]);
+
+    // Pin hot-repo in settings.json so it classifies as Hot (5m TTL).
+    let hot_canon = repo_observatory_remote::discovery::canonicalize_path(&repo_hot).unwrap();
+    let hot_id = repo_observatory_remote::discovery::repository_id(&hot_canon);
+    let settings = serde_json::json!({
+        "root": workspace.to_str().unwrap(),
+        "pinnedRepos": [hot_id],
+        "excludedFolders": [],
+        "repoGroups": []
+    });
+    fs::write(
+        data_dir.join("settings.json"),
+        serde_json::to_vec_pretty(&settings).unwrap(),
+    )
+    .unwrap();
+
+    let cfg = RemoteConfig::default();
+    let ctx = discover_workspace(None, Some(&data_dir), &cfg, &TargetFilter::default()).unwrap();
+    assert_eq!(ctx.repositories.len(), 3);
+
+    // Initial smart refresh probes all 3 repositories (no cached snapshot yet).
+    let first = run_refresh(&ctx, &cfg, RefreshPolicy::Smart, false, true)
+        .await
+        .unwrap();
+    assert!(first.smart);
+    assert_eq!(first.probe.probed, 3);
+    let tiers_first = first.tiers.as_ref().unwrap();
+    assert_eq!(tiers_first.hot.total, 1);
+    assert_eq!(tiers_first.warm.total, 1);
+    assert_eq!(tiers_first.cold.total, 1);
+
+    // Backdate cached probe timestamps to 10 minutes ago:
+    // - Hot (5m TTL) is STALE -> must be re-probed
+    // - Warm (15m TTL) is FRESH -> must be skipped
+    // - Cold (2h TTL) is FRESH -> must be skipped
+    let mut snap = load_snapshot(&data_dir).unwrap();
+    let ten_min_ago = (chrono::Utc::now() - chrono::Duration::minutes(10))
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    for entry in snap.repositories.values_mut() {
+        if let Some(ref mut p) = entry.probe {
+            p.checked_at = ten_min_ago.clone();
+        }
+    }
+    save_snapshot_atomic(&data_dir, &snap).unwrap();
+
+    let second = run_refresh(&ctx, &cfg, RefreshPolicy::Smart, false, true)
+        .await
+        .unwrap();
+    assert_eq!(second.probe.probed, 1);
+    assert_eq!(second.skipped_fresh_probe, 2);
+    let tiers_second = second.tiers.as_ref().unwrap();
+    assert_eq!(tiers_second.hot.probed, 1);
+    assert_eq!(tiers_second.hot.skipped_fresh_probe, 0);
+    assert_eq!(tiers_second.warm.probed, 0);
+    assert_eq!(tiers_second.warm.skipped_fresh_probe, 1);
+    assert_eq!(tiers_second.cold.probed, 0);
+    assert_eq!(tiers_second.cold.skipped_fresh_probe, 1);
 }

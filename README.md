@@ -24,8 +24,15 @@
 All commands read `settings.json` from Repo Observatory's AppData directory by default and support `--root <DIR>`, `--data-dir <DIR>`, `--group <GROUP>`, `--repo <REPO>`, `--host <HOST>`, `--pinned`, `--no-cache`, and `--json`:
 
 ```bash
-# List detected remote hosts, resolved providers, and auth readiness (no network)
+# List detected & configured remote hosts, resolved providers, and auth readiness (no network)
 repo-observatory-remote hosts
+
+# Add a self-hosted GitLab instance or SSH alias to remote-config.json (atomic 0600 write)
+repo-observatory-remote hosts add gitlab-work --provider gitlab --api-url https://gitlab.intra.example.com --auth glab
+
+# Diagnose DNS, OS TLS trust (corporate CAs), auth, and GraphQL/REST health per host
+repo-observatory-remote hosts doctor
+repo-observatory-remote hosts doctor --host gitlab-work --json
 
 # Zero-write `git ls-remote` drift detection across the workspace or one group
 repo-observatory-remote probe
@@ -34,18 +41,21 @@ repo-observatory-remote probe --group core --json
 # Probe first, then fetch ONLY repositories whose origin actually moved
 repo-observatory-remote fetch --drifted
 
-# Sync read-only GitLab/GitHub MR/PRs, review state, conflicts, CI + failed jobs, remote commits, and latest release
+# Sync read-only GitLab/GitHub MR/PRs, unresolved review discussions, review state, conflicts, CI + failed jobs, remote commits, and latest release
 repo-observatory-remote sync
 repo-observatory-remote sync --pinned
 
-# Combined one-shot probe + sync with freshness TTL (ideal for background timers)
+# Combined one-shot probe + sync with fixed TTL or 3-tier adaptive smart TTL (hot=5m, warm=15m, cold=2h)
+repo-observatory-remote refresh --smart
 repo-observatory-remote refresh --min-age 10m
-repo-observatory-remote refresh --min-age 10m --fetch-drifted
+repo-observatory-remote refresh --smart --fetch-drifted
 
 # Read cached remote-snapshot.json completely offline
 repo-observatory-remote status
 repo-observatory-remote status --drifted
 repo-observatory-remote status --open-mrs
+repo-observatory-remote status --unresolved
+repo-observatory-remote status --current-branch-mr
 repo-observatory-remote status --ci-failed --json
 ```
 
@@ -81,18 +91,31 @@ On Windows (Scoop or portable ZIP):
 
 | Tool | Network / `.git/` | Description |
 | :--- | :--- | :--- |
-| `remote_hosts` | None / None | List detected hosts, resolved providers, and auth readiness |
-| `remote_status` | None / None | Read cached `remote-snapshot.json` locally (`onlyDrifted`, `onlyOpenRequests`, `onlyCiFailed`) |
+| `remote_hosts` | None / None | List detected & configured hosts, resolved providers, and auth readiness |
+| `remote_doctor` | Remote / None | End-to-end host diagnostics (DNS, OS TLS trust, auth, GraphQL/REST smoke check + hints) |
+| `remote_status` | None / None | Read cached `remote-snapshot.json` locally (`onlyDrifted`, `onlyOpenRequests`, `onlyUnresolved`, `onlyCurrentBranchMr`, `onlyCiFailed`) |
 | `remote_probe` | Remote / None | Zero-write `git ls-remote` drift check (`drifted`, `upstreamGone`, `latestTag`) |
-| `remote_sync` | Remote / None | Read-only GitLab/GitHub MR/PR, CI, remote commits, and release sync |
-| `remote_refresh` | Remote / Optional | Combined probe + sync with `minAgeSeconds` TTL and opt-in `fetchDrifted` (default `false`) |
+| `remote_sync` | Remote / None | Read-only GitLab/GitHub MR/PR, unresolved discussions, branch correlation, CI, remote commits, and release sync |
+| `remote_refresh` | Remote / Optional | Combined probe + sync with `minAgeSeconds` or `smart` 3-tier TTL and opt-in `fetchDrifted` (default `false`) |
 | `remote_fetch` | Remote / `refs/remotes/*` | Explicit `git fetch --prune --no-auto-gc` (`driftedOnly` defaults to `true`, skips locked repos) |
 
 ## Self-hosted GitLab & SSH aliases (`remote-config.json`)
 
 `gitlab.com` and `github.com` work with zero configuration. Other remotes work automatically in Git-only mode (`probe` / `fetch`).
 
-To map an intranet/self-hosted GitLab instance or an `~/.ssh/config` host alias, create `remote-config.json` in Repo Observatory's data directory:
+To map an intranet/self-hosted GitLab instance or an `~/.ssh/config` host alias, use `hosts add` (writes `remote-config.json` atomically with `0600` permissions) and verify with `hosts doctor`:
+
+```bash
+repo-observatory-remote hosts add gitlab-work \
+  --provider gitlab \
+  --api-url https://gitlab.intra.example.com \
+  --auth glab \
+  --concurrency 4
+
+repo-observatory-remote hosts doctor --host gitlab-work
+```
+
+Config file location (inside Repo Observatory's data directory):
 
 - **macOS:** `~/Library/Application Support/dev.durlecode.repo-observatory/remote-config.json`
 - **Windows:** `%APPDATA%\dev.durlecode.repo-observatory\remote-config.json`
@@ -160,7 +183,7 @@ cargo build --release
 
 ## Optional background refresh
 
-To keep Repo Observatory v0.8.0+ fresh automatically without keeping a resident daemon in memory, schedule `repo-observatory-remote refresh --min-age 10m` every 15 minutes (zero `.git/` writes):
+To keep Repo Observatory v0.8.0+ fresh automatically without keeping a resident daemon in memory, schedule `repo-observatory-remote refresh --smart` (hot 5m / warm 15m / cold 2h) or `refresh --min-age 10m` every 15 minutes (zero `.git/` writes):
 
 <details>
 <summary><strong>macOS — LaunchAgent (every 15 minutes while awake)</strong></summary>
