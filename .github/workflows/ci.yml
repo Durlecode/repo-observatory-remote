@@ -83,7 +83,7 @@ jobs:
               lines = [json.loads(line) for line in fh if line.strip()]
           assert len(lines) == 2, f"Expected 2 responses, got {len(lines)}"
           tools = [t["name"] for t in lines[1]["result"]["tools"]]
-          assert len(tools) == 7, f"Expected 7 MCP tools, got {tools}"
+          assert len(tools) == 8, f"Expected 8 MCP tools, got {tools}"
           ' "$TMP_DATA/hosts.json" "$TMP_DATA/mcp.jsonl"
 
       - name: Smoke test CLI and MCP stdio handshake (Windows)
@@ -113,4 +113,4 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "mcp failed with exit code $LASTEXITCODE" }
           $lines = @($mcpOut | Where-Object { $_.Trim() -ne "" } | ForEach-Object { $_ | ConvertFrom-Json })
           if ($lines.Count -ne 2) { throw "Expected 2 MCP responses, got $($lines.Count)" }
-          if ($lines[1].result.tools.Count -ne 7) { throw "Expected 7 MCP tools, got $($lines[1].result.tools.Count)" }
+          if ($lines[1].result.tools.Count -ne 8) { throw "Expected 8 MCP tools, got $($lines[1].result.tools.Count)" }

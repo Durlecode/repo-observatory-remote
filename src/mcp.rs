@@ -13,6 +13,7 @@ use crate::engine::{
     StatusFilter,
 };
 use crate::error::{sanitize_message, AppError};
+use crate::events::{parse_lookback_duration, parse_severity, read_changes, ChangesFilter};
 
 const SERVER_NAME: &str = "repo-observatory-remote";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -268,6 +269,7 @@ async fn handle_tool_call(
         "remote_hosts" => call_remote_hosts(args, data_dir_override).await,
         "remote_doctor" => call_remote_doctor(args, data_dir_override).await,
         "remote_status" => call_remote_status(args, data_dir_override),
+        "remote_changes" => call_remote_changes(args, data_dir_override),
         "remote_probe" => call_remote_probe(args, data_dir_override).await,
         "remote_sync" => call_remote_sync(args, data_dir_override).await,
         "remote_refresh" => call_remote_refresh(args, data_dir_override).await,
@@ -432,6 +434,7 @@ fn call_remote_status(
             "onlyCiFailed",
             "onlyUnresolved",
             "onlyCurrentBranchMr",
+            "onlySubmoduleDrifted",
         ],
     )?;
     let filter = StatusFilter {
@@ -440,6 +443,7 @@ fn call_remote_status(
         only_ci_failed: optional_bool(args, "onlyCiFailed")?.unwrap_or(false),
         only_unresolved: optional_bool(args, "onlyUnresolved")?.unwrap_or(false),
         only_current_branch_mr: optional_bool(args, "onlyCurrentBranchMr")?.unwrap_or(false),
+        only_submodule_drifted: optional_bool(args, "onlySubmoduleDrifted")?.unwrap_or(false),
     };
 
     let data_dir = resolve_data_dir(data_dir_override)?;
@@ -451,6 +455,51 @@ fn call_remote_status(
         &common.filter,
     )?;
     let report = read_status(&ctx, &filter);
+    serde_json::to_value(report).map_err(|e| ToolExecError::Business(e.to_string()))
+}
+
+fn call_remote_changes(
+    args: &Map<String, Value>,
+    data_dir_override: Option<&Path>,
+) -> Result<Value, ToolExecError> {
+    let common = parse_common_args(
+        args,
+        &[
+            "root", "group", "repo", "host", "pinned", "since", "severity", "limit",
+        ],
+    )?;
+    let since = match optional_string(args, "since")? {
+        Some(raw) => Some(parse_lookback_duration(&raw)?),
+        None => None,
+    };
+    let min_severity = match optional_string(args, "severity")? {
+        Some(raw) => Some(parse_severity(&raw)?),
+        None => None,
+    };
+    let limit = match optional_u64(args, "limit", 200)? {
+        Some(0) => {
+            return Err(ToolExecError::InvalidParams(
+                "Argument 'limit' must be at least 1".into(),
+            ))
+        }
+        Some(n) => Some(n as usize),
+        None => None,
+    };
+
+    let data_dir = resolve_data_dir(data_dir_override)?;
+    let cfg = load_remote_config(&data_dir)?;
+    let ctx = discover_workspace(
+        common.root.as_deref(),
+        Some(&data_dir),
+        &cfg,
+        &common.filter,
+    )?;
+    let filter = ChangesFilter {
+        since,
+        min_severity,
+        limit,
+    };
+    let report = read_changes(&ctx, &filter);
     serde_json::to_value(report).map_err(|e| ToolExecError::Business(e.to_string()))
 }
 
@@ -670,7 +719,32 @@ fn tool_definitions() -> Value {
                     "onlyOpenRequests": { "type": "boolean", "description": "Return only repositories with open MRs or PRs." },
                     "onlyCiFailed": { "type": "boolean", "description": "Return only repositories whose default-branch CI failed." },
                     "onlyUnresolved": { "type": "boolean", "description": "Return only repositories with unresolved MR/PR review discussions." },
-                    "onlyCurrentBranchMr": { "type": "boolean", "description": "Return only repositories with an open MR/PR matching the live local current branch." }
+                    "onlyCurrentBranchMr": { "type": "boolean", "description": "Return only repositories with an open MR/PR matching the live local current branch." },
+                    "onlySubmoduleDrifted": { "type": "boolean", "description": "Return only repositories whose declared .gitmodules remote moved ahead of its pinned commit." }
+                }
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "remote_changes",
+            "description": "Read recent state transitions recorded in remote-events.json locally (zero network): CI failures/recoveries, new or conflicted MR/PRs, increased unresolved discussions, origin drift, submodule drift, and new releases.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "root": { "type": "string", "maxLength": 512, "description": "Optional workspace root path override." },
+                    "group": { "type": "string", "maxLength": 128, "description": "Optional Repo Observatory group ID or name." },
+                    "repo": { "type": "string", "maxLength": 256, "description": "Optional single repository selector (20-hex id, relative path, or unique name)." },
+                    "host": { "type": "string", "maxLength": 256, "description": "Optional remote hostname filter." },
+                    "pinned": { "type": "boolean", "description": "Restrict to pinned repositories." },
+                    "since": { "type": "string", "maxLength": 32, "description": "Optional lookback window such as '15m', '2h', '7d' (max 30d)." },
+                    "severity": { "type": "string", "enum": ["info", "warning", "critical"], "description": "Optional minimum severity filter." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum number of events to return (default 50)." }
                 }
             },
             "annotations": {

@@ -50,13 +50,16 @@ repo-observatory-remote refresh --smart
 repo-observatory-remote refresh --min-age 10m
 repo-observatory-remote refresh --smart --fetch-drifted
 
-# Read cached remote-snapshot.json completely offline
+# Read cached remote-snapshot.json or transition log (remote-events.json) completely offline
 repo-observatory-remote status
 repo-observatory-remote status --drifted
+repo-observatory-remote status --submodules-drifted
 repo-observatory-remote status --open-mrs
 repo-observatory-remote status --unresolved
 repo-observatory-remote status --current-branch-mr
 repo-observatory-remote status --ci-failed --json
+repo-observatory-remote status --changes --since 24h
+repo-observatory-remote events --severity warning --limit 20 --json
 ```
 
 ## MCP stdio server
@@ -93,8 +96,9 @@ On Windows (Scoop or portable ZIP):
 | :--- | :--- | :--- |
 | `remote_hosts` | None / None | List detected & configured hosts, resolved providers, and auth readiness |
 | `remote_doctor` | Remote / None | End-to-end host diagnostics (DNS, OS TLS trust, auth, GraphQL/REST smoke check + hints) |
-| `remote_status` | None / None | Read cached `remote-snapshot.json` locally (`onlyDrifted`, `onlyOpenRequests`, `onlyUnresolved`, `onlyCurrentBranchMr`, `onlyCiFailed`) |
-| `remote_probe` | Remote / None | Zero-write `git ls-remote` drift check (`drifted`, `upstreamGone`, `latestTag`) |
+| `remote_status` | None / None | Read cached `remote-snapshot.json` locally (`onlyDrifted`, `onlySubmoduleDrifted`, `onlyOpenRequests`, `onlyUnresolved`, `onlyCurrentBranchMr`, `onlyCiFailed`) |
+| `remote_changes` | None / None | Read bounded snapshot transition events from `remote-events.json` (`since`, `severity`, `limit`) |
+| `remote_probe` | Remote / None | Zero-write `git ls-remote` drift check (`drifted`, `upstreamGone`, `latestTag`, and deduplicated `.gitmodules` remote drift) |
 | `remote_sync` | Remote / None | Read-only GitLab/GitHub MR/PR, unresolved discussions, branch correlation, CI, remote commits, and release sync |
 | `remote_refresh` | Remote / Optional | Combined probe + sync with `minAgeSeconds` or `smart` 3-tier TTL and opt-in `fetchDrifted` (default `false`) |
 | `remote_fetch` | Remote / `refs/remotes/*` | Explicit `git fetch --prune --no-auto-gc` (`driftedOnly` defaults to `true`, skips locked repos) |

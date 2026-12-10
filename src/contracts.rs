@@ -175,6 +175,29 @@ pub struct RepoRemoteSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct SubmoduleProbeInfo {
+    pub name: String,
+    pub path: String,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_head_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_sha: Option<String>,
+    pub drifted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_mismatch: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ProbeInfo {
     pub checked_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -196,6 +219,8 @@ pub struct ProbeInfo {
     pub remote_branch_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub submodules: Vec<SubmoduleProbeInfo>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

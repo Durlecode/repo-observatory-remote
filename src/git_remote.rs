@@ -139,6 +139,7 @@ pub async fn probe_repository(
         drifted: default_drifted || current_drifted || upstream_gone,
         remote_branch_count: parsed.heads.len(),
         latest_tag: parsed.latest_tag,
+        submodules: Vec::new(),
     })
 }
 
@@ -199,12 +200,12 @@ pub async fn fetch_repository(
     })
 }
 
-struct CmdOutput {
-    stdout: String,
-    stderr: String,
+pub(crate) struct CmdOutput {
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
 }
 
-async fn run_git(args: &[&str], timeout: Duration) -> Result<CmdOutput, GitOpFailure> {
+pub(crate) async fn run_git(args: &[&str], timeout: Duration) -> Result<CmdOutput, GitOpFailure> {
     let mut cmd = Command::new("git");
     cmd.args(args)
         .stdin(Stdio::null())
@@ -313,15 +314,15 @@ fn is_connectivity_error(stderr: &str) -> bool {
     patterns.iter().any(|p| lower.contains(p))
 }
 
-#[derive(Default)]
-struct LsRemoteParsed {
-    symref_head_branch: Option<String>,
-    head_sha: Option<String>,
-    heads: HashMap<String, String>,
-    latest_tag: Option<String>,
+#[derive(Clone, Default)]
+pub(crate) struct LsRemoteParsed {
+    pub(crate) symref_head_branch: Option<String>,
+    pub(crate) head_sha: Option<String>,
+    pub(crate) heads: HashMap<String, String>,
+    pub(crate) latest_tag: Option<String>,
 }
 
-fn parse_ls_remote(stdout: &str) -> LsRemoteParsed {
+pub(crate) fn parse_ls_remote(stdout: &str) -> LsRemoteParsed {
     let mut parsed = LsRemoteParsed::default();
     let mut tags: Vec<String> = Vec::new();
 
