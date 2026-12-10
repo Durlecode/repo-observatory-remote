@@ -44,7 +44,7 @@ async fn mcp_handles_initialize_tools_list_batch_and_strict_validation() {
     assert_eq!(batch.len(), 2);
     assert_eq!(batch[0]["id"], 2);
     let tools = batch[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 8);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
@@ -52,6 +52,7 @@ async fn mcp_handles_initialize_tools_list_batch_and_strict_validation() {
             "remote_hosts",
             "remote_doctor",
             "remote_status",
+            "remote_changes",
             "remote_probe",
             "remote_sync",
             "remote_refresh",
@@ -111,4 +112,25 @@ async fn mcp_remote_hosts_and_status_return_structured_content() {
     });
     let err_responses = exchange(&format!("{bad_refresh}\n"), &data_dir).await;
     assert_eq!(err_responses[0]["error"]["code"], -32602);
+
+    // remote_changes returns structured offline response and validates severity
+    let changes_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "c1",
+        "method": "tools/call",
+        "params": {
+            "name": "remote_changes",
+            "arguments": {
+                "root": workspace.to_str().unwrap(),
+                "since": "24h",
+                "severity": "warning"
+            }
+        }
+    });
+    let changes_resp = exchange(&format!("{changes_req}\n"), &data_dir).await;
+    assert_eq!(changes_resp[0]["result"]["isError"], false);
+    assert_eq!(
+        changes_resp[0]["result"]["structuredContent"]["logPresent"],
+        false
+    );
 }

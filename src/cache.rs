@@ -261,36 +261,38 @@ pub fn load_snapshot(data_dir: &Path) -> Option<RemoteSnapshot> {
 }
 
 /// Merges partial updates into `remote-snapshot.json` (preserving unrelated cached repositories
-/// for the same root) and persists atomically with 0600 permissions on Unix.
+/// for the same root), appends any detected state transitions into `remote-events.json`, and
+/// persists both atomically with `0600` permissions on Unix.
 pub fn merge_and_save_snapshot(
     data_dir: &Path,
     root: &Path,
     host_updates: impl IntoIterator<Item = (String, HostHealth)>,
     repo_updates: impl IntoIterator<Item = RepoRemoteSnapshot>,
-) -> Result<(RemoteSnapshot, PathBuf), AppError> {
+) -> Result<(RemoteSnapshot, PathBuf, Vec<crate::events::RemoteEvent>), AppError> {
     let root_str = root.to_string_lossy().into_owned();
     let now = now_iso();
+    let updates: Vec<RepoRemoteSnapshot> = repo_updates.into_iter().collect();
 
-    let mut snapshot = match load_snapshot(data_dir) {
-        Some(existing)
-            if existing
-                .root
-                .as_deref()
-                .is_some_and(|stored| paths_equal(Path::new(stored), root)) =>
-        {
-            existing
-        }
-        _ => RemoteSnapshot::empty(Some(root_str.clone()), now.clone()),
-    };
+    let previous_same_root = load_snapshot(data_dir).filter(|existing| {
+        existing
+            .root
+            .as_deref()
+            .is_some_and(|stored| paths_equal(Path::new(stored), root))
+    });
 
-    snapshot.generated_at = now;
+    let new_events = crate::events::detect_transitions(previous_same_root.as_ref(), &updates, &now);
+
+    let mut snapshot = previous_same_root
+        .unwrap_or_else(|| RemoteSnapshot::empty(Some(root_str.clone()), now.clone()));
+
+    snapshot.generated_at = now.clone();
     snapshot.root = Some(root_str);
 
     for (host, health) in host_updates {
         snapshot.hosts.insert(host, health);
     }
 
-    for update in repo_updates {
+    for update in updates {
         let entry = snapshot
             .repositories
             .entry(update.repository_id.clone())
@@ -314,7 +316,8 @@ pub fn merge_and_save_snapshot(
     }
 
     let path = save_snapshot_atomic(data_dir, &snapshot)?;
-    Ok((snapshot, path))
+    crate::events::append_and_save_events(data_dir, root, &now, &new_events)?;
+    Ok((snapshot, path, new_events))
 }
 
 pub fn save_snapshot_atomic(
@@ -324,7 +327,7 @@ pub fn save_snapshot_atomic(
     write_json_atomic(data_dir, REMOTE_SNAPSHOT_FILE, snapshot)
 }
 
-fn write_json_atomic<T: Serialize>(
+pub(crate) fn write_json_atomic<T: Serialize>(
     data_dir: &Path,
     filename: &str,
     payload: &T,
@@ -418,6 +421,7 @@ mod tests {
                 drifted: false,
                 remote_branch_count: 1,
                 latest_tag: None,
+                submodules: Vec::new(),
             }),
             fetch: None,
             forge: None,
@@ -440,7 +444,7 @@ mod tests {
             error: None,
         };
 
-        let (merged, _) = merge_and_save_snapshot(dir.path(), root, [], [repo_b]).unwrap();
+        let (merged, _, _) = merge_and_save_snapshot(dir.path(), root, [], [repo_b]).unwrap();
         assert_eq!(merged.repositories.len(), 2);
         assert!(merged.repositories.contains_key("aaaaaaaaaaaaaaaaaaaa"));
         assert!(merged.repositories.contains_key("bbbbbbbbbbbbbbbbbbbb"));

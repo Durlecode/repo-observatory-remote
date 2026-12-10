@@ -9,6 +9,9 @@ use repo_observatory_remote::discovery::{discover_workspace, TargetFilter};
 use repo_observatory_remote::engine::{
     read_status, run_fetch, run_probe, run_refresh, RefreshPolicy, StatusFilter,
 };
+use repo_observatory_remote::events::{
+    read_changes, ChangesFilter, EventSeverity, RemoteEventKind,
+};
 
 fn git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
@@ -228,4 +231,105 @@ async fn smart_refresh_applies_tiered_ttls_for_hot_warm_and_cold_repos() {
     assert_eq!(tiers_second.warm.skipped_fresh_probe, 1);
     assert_eq!(tiers_second.cold.probed, 0);
     assert_eq!(tiers_second.cold.skipped_fresh_probe, 1);
+}
+
+#[tokio::test]
+async fn probe_detects_remote_submodule_drift_and_records_transition_events() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    let remotes = tmp.path().join("remotes");
+    let external = tmp.path().join("external");
+    let data_dir = tmp.path().join("appdata");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&remotes).unwrap();
+    fs::create_dir_all(&external).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+
+    // Shared white-label core repo + bare remote.
+    let (_socle_seed, bare_socle) = setup_repo_with_bare_remote(&external, &remotes, "socle");
+
+    // Consumer app repo + bare remote.
+    let (repo_app, _bare_app) = setup_repo_with_bare_remote(&workspace, &remotes, "client-app");
+
+    // Add `socle` as a submodule at `libs/socle` using a relative URL (`../socle.git`) to verify
+    // relative `.gitmodules` URL resolution against the parent remote.
+    git(
+        &repo_app,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-b",
+            "main",
+            "../socle.git",
+            "libs/socle",
+        ],
+    );
+    git(&repo_app, &["commit", "-m", "chore: pin socle submodule"]);
+    git(&repo_app, &["push", "origin", "main"]);
+
+    let cfg = RemoteConfig::default();
+    let ctx = discover_workspace(
+        Some(&workspace),
+        Some(&data_dir),
+        &cfg,
+        &TargetFilter::default(),
+    )
+    .unwrap();
+    assert_eq!(ctx.repositories.len(), 1);
+
+    // First probe: submodule is up to date; cold cache emits zero transition events.
+    let first = run_probe(&ctx, &cfg, true).await.unwrap();
+    assert_eq!(first.probed, 1);
+    assert_eq!(first.submodules_drifted, 0);
+    assert!(first.new_events.is_empty());
+    let first_subs = &first.repositories[0].probe.as_ref().unwrap().submodules;
+    assert_eq!(first_subs.len(), 1);
+    assert_eq!(first_subs[0].path, "libs/socle");
+    assert!(!first_subs[0].drifted);
+    assert_eq!(first_subs[0].pinned_sha, first_subs[0].remote_sha);
+
+    // Push an upstream commit to the shared `socle` remote.
+    push_external_commit(&bare_socle, &external, "core-update.txt", "feat: new socle");
+
+    // Second probe: consumer repo itself hasn't moved, but its submodule remote moved ahead!
+    let second = run_probe(&ctx, &cfg, true).await.unwrap();
+    assert_eq!(second.drifted, 0);
+    assert_eq!(second.submodules_drifted, 1);
+    let second_subs = &second.repositories[0].probe.as_ref().unwrap().submodules;
+    assert!(second_subs[0].drifted);
+    assert_ne!(second_subs[0].pinned_sha, second_subs[0].remote_sha);
+    assert!(second
+        .new_events
+        .iter()
+        .any(|e| e.kind == RemoteEventKind::SubmoduleDrifted));
+
+    // Offline status --submodules-drifted finds `client-app`.
+    let status = read_status(
+        &ctx,
+        &StatusFilter {
+            only_submodule_drifted: true,
+            ..StatusFilter::default()
+        },
+    );
+    assert_eq!(status.total, 1);
+    assert_eq!(status.submodules_drifted, 1);
+
+    // Offline events / changes log recorded the SubmoduleDrifted warning.
+    let changes = read_changes(&ctx, &ChangesFilter::default());
+    assert!(changes.log_present);
+    assert_eq!(changes.total, 1);
+    assert_eq!(changes.warning, 1);
+    assert_eq!(changes.events[0].kind, RemoteEventKind::SubmoduleDrifted);
+
+    // Severity filtering hides warning when requesting critical only.
+    let crit_only = read_changes(
+        &ctx,
+        &ChangesFilter {
+            min_severity: Some(EventSeverity::Critical),
+            ..ChangesFilter::default()
+        },
+    );
+    assert_eq!(crit_only.total, 0);
 }

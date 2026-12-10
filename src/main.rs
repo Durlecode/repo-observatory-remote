@@ -16,6 +16,11 @@ use repo_observatory_remote::engine::{
     StatusReport, SyncReport,
 };
 use repo_observatory_remote::error::AppError;
+use repo_observatory_remote::events::{
+    parse_lookback_duration, parse_severity, read_changes, ChangesFilter, ChangesReport,
+    EventSeverity, RemoteEvent,
+};
+use repo_observatory_remote::forge::short_sha;
 use repo_observatory_remote::mcp::serve_stdio;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -62,6 +67,10 @@ enum CommandAction {
     Status {
         common: CommonOpts,
         filter: StatusFilter,
+    },
+    Changes {
+        common: CommonOpts,
+        filter: ChangesFilter,
     },
     Mcp {
         data_dir: Option<PathBuf>,
@@ -209,6 +218,16 @@ async fn execute(action: CommandAction) -> Result<(), AppError> {
                 print_json(&report)?;
             } else {
                 print_status_human(&report);
+            }
+            Ok(())
+        }
+        CommandAction::Changes { common, filter } => {
+            let (ctx, _cfg) = build_context(&common)?;
+            let report = read_changes(&ctx, &filter);
+            if common.json {
+                print_json(&report)?;
+            } else {
+                print_changes_human(&report);
             }
             Ok(())
         }
@@ -419,6 +438,8 @@ fn parse_common_subcommand(sub: &str, rest: &[String]) -> Result<CommandAction, 
     let mut common = CommonOpts::default();
     let mut drifted_only = false;
     let mut status_filter = StatusFilter::default();
+    let mut status_changes = false;
+    let mut changes_filter = ChangesFilter::default();
     let mut min_age: Option<Duration> = None;
     let mut smart = false;
     let mut fetch_drifted = false;
@@ -481,6 +502,59 @@ fn parse_common_subcommand(sub: &str, rest: &[String]) -> Result<CommandAction, 
                     status_filter.only_current_branch_mr = true;
                 } else {
                     return Err(AppError::Usage(format!("{arg} is only valid for 'status'")));
+                }
+            }
+            "--submodules-drifted" => {
+                if sub == "status" {
+                    status_filter.only_submodule_drifted = true;
+                } else {
+                    return Err(AppError::Usage(format!("{arg} is only valid for 'status'")));
+                }
+            }
+            "--changes" => {
+                if sub == "status" {
+                    status_changes = true;
+                } else {
+                    return Err(AppError::Usage(format!("{arg} is only valid for 'status'")));
+                }
+            }
+            "--since" => {
+                if matches!(sub, "status" | "events" | "changes") {
+                    let raw = next_value(rest, &mut i, "--since")?;
+                    changes_filter.since = Some(parse_lookback_duration(&raw)?);
+                } else {
+                    return Err(AppError::Usage(
+                        "--since is only valid for 'events', 'changes', or 'status --changes'"
+                            .into(),
+                    ));
+                }
+            }
+            "--severity" => {
+                if matches!(sub, "status" | "events" | "changes") {
+                    let raw = next_value(rest, &mut i, "--severity")?;
+                    changes_filter.min_severity = Some(parse_severity(&raw)?);
+                } else {
+                    return Err(AppError::Usage(
+                        "--severity is only valid for 'events', 'changes', or 'status --changes'"
+                            .into(),
+                    ));
+                }
+            }
+            "--limit" => {
+                if matches!(sub, "status" | "events" | "changes") {
+                    let raw = next_value(rest, &mut i, "--limit")?;
+                    let parsed = raw
+                        .parse::<usize>()
+                        .map_err(|_| AppError::Usage(format!("Invalid --limit value '{raw}'")))?;
+                    if parsed == 0 || parsed > 200 {
+                        return Err(AppError::Usage("--limit must be between 1 and 200".into()));
+                    }
+                    changes_filter.limit = Some(parsed);
+                } else {
+                    return Err(AppError::Usage(
+                        "--limit is only valid for 'events', 'changes', or 'status --changes'"
+                            .into(),
+                    ));
                 }
             }
             "--min-age" => {
@@ -547,9 +621,22 @@ fn parse_common_subcommand(sub: &str, rest: &[String]) -> Result<CommandAction, 
                 fetch_drifted,
             })
         }
-        "status" => Ok(CommandAction::Status {
+        "status" => {
+            if status_changes {
+                Ok(CommandAction::Changes {
+                    common,
+                    filter: changes_filter,
+                })
+            } else {
+                Ok(CommandAction::Status {
+                    common,
+                    filter: status_filter,
+                })
+            }
+        }
+        "events" | "changes" => Ok(CommandAction::Changes {
             common,
-            filter: status_filter,
+            filter: changes_filter,
         }),
         other => Err(AppError::Usage(format!("Unknown subcommand '{other}'"))),
     }
@@ -734,24 +821,29 @@ fn format_outcome(outcome: CheckOutcome) -> &'static str {
 
 fn print_probe_human(report: &ProbeReport) {
     println!(
-        "Probe: {} total | {} probed | {} drifted | {} upstream-gone | {} no-remote | {} errors",
+        "Probe: {} total | {} probed | {} drifted | {} upstream-gone | {} submodules-drifted | {} no-remote | {} errors",
         report.total,
         report.probed,
         report.drifted,
         report.upstream_gone,
+        report.submodules_drifted,
         report.skipped_no_remote,
         report.errors
     );
     print_host_warnings(&report.hosts);
     for r in &report.repositories {
         if let Some(ref p) = r.probe {
-            if p.drifted || p.upstream_gone {
+            let drifted_subs: Vec<_> = p.submodules.iter().filter(|s| s.drifted).collect();
+            if p.drifted || p.upstream_gone || !drifted_subs.is_empty() {
                 let mut tags = Vec::new();
                 if p.drifted {
                     tags.push("DRIFTED");
                 }
                 if p.upstream_gone {
                     tags.push("UPSTREAM_GONE");
+                }
+                if !drifted_subs.is_empty() {
+                    tags.push("SUBMODULE_DRIFT");
                 }
                 let branch = p.default_branch.as_deref().unwrap_or("-");
                 let tag = p.latest_tag.as_deref().unwrap_or("-");
@@ -763,11 +855,38 @@ fn print_probe_human(report: &ProbeReport) {
                     p.remote_branch_count,
                     tag
                 );
+                for sub in drifted_subs {
+                    print_submodule_line(sub);
+                }
             }
         } else if let Some(ref err) = r.error {
             println!("  {:<28} [ERROR] {}", r.relative_path, err);
         }
     }
+    print_new_events_summary(&report.new_events);
+}
+
+fn print_submodule_line(sub: &repo_observatory_remote::contracts::SubmoduleProbeInfo) {
+    let branch = sub.target_branch.as_deref().unwrap_or("HEAD");
+    let pin = sub
+        .pinned_sha
+        .as_deref()
+        .map(short_sha)
+        .unwrap_or_else(|| "-".into());
+    let rem = sub
+        .remote_sha
+        .as_deref()
+        .map(short_sha)
+        .unwrap_or_else(|| "-".into());
+    let local_note = if sub.local_mismatch {
+        " [LOCAL_MISMATCH]"
+    } else {
+        ""
+    };
+    println!(
+        "      [SUBMODULE] {} ({}) pinned={} -> remote={}{}",
+        sub.path, branch, pin, rem, local_note
+    );
 }
 
 fn print_fetch_human(report: &FetchReport) {
@@ -863,6 +982,7 @@ fn print_sync_human(report: &SyncReport) {
             println!("  {:<28} [ERROR] {}", r.relative_path, err);
         }
     }
+    print_new_events_summary(&report.new_events);
 }
 
 fn print_mr_line(mr: &repo_observatory_remote::contracts::OpenMergeRequest) {
@@ -945,10 +1065,11 @@ fn print_status_human(report: &StatusReport) {
         return;
     }
     println!(
-        "Cached remote status ({}): {} repos | {} drifted | {} open MR/PR ({} current-branch, {} agent, {} unresolved) | {} CI failed",
+        "Cached remote status ({}): {} repos | {} drifted | {} submodules-drifted | {} open MR/PR ({} current-branch, {} agent, {} unresolved) | {} CI failed",
         report.generated_at.as_deref().unwrap_or("-"),
         report.total,
         report.drifted,
+        report.submodules_drifted,
         report.open_requests_total,
         report.current_branch_requests,
         report.agent_branch_requests,
@@ -993,6 +1114,11 @@ fn print_status_human(report: &StatusReport) {
             ci,
             extra
         );
+        if let Some(ref probe) = r.probe {
+            for sub in probe.submodules.iter().filter(|s| s.drifted) {
+                print_submodule_line(sub);
+            }
+        }
         if let Some(ref forge) = r.forge {
             for mr in &forge.open_requests {
                 if mr.is_current_branch
@@ -1004,6 +1130,55 @@ fn print_status_human(report: &StatusReport) {
             }
         }
     }
+}
+
+fn print_changes_human(report: &ChangesReport) {
+    if !report.log_present {
+        println!(
+            "No cached transition events yet for {}. Run `probe`, `sync`, or `refresh` to record state changes.",
+            report.root
+        );
+        return;
+    }
+    println!(
+        "Remote changes ({}): {} event(s) | {} critical | {} warning | {} info",
+        report.updated_at.as_deref().unwrap_or("-"),
+        report.total,
+        report.critical,
+        report.warning,
+        report.info
+    );
+    for ev in &report.events {
+        print_event_line(ev);
+    }
+}
+
+fn print_new_events_summary(events: &[RemoteEvent]) {
+    if events.is_empty() {
+        return;
+    }
+    println!("  New transitions detected: {}", events.len());
+    for ev in events.iter().take(10) {
+        print_event_line(ev);
+    }
+    if events.len() > 10 {
+        println!(
+            "    ... and {} more (run `repo-observatory-remote status --changes`)",
+            events.len() - 10
+        );
+    }
+}
+
+fn print_event_line(ev: &RemoteEvent) {
+    let badge = match ev.severity {
+        EventSeverity::Critical => "CRIT",
+        EventSeverity::Warning => "WARN",
+        EventSeverity::Info => "INFO",
+    };
+    println!(
+        "  [{badge:<4}] {}  {:<24}  {}",
+        ev.detected_at, ev.relative_path, ev.summary
+    );
 }
 
 fn print_host_warnings(
@@ -1022,7 +1197,7 @@ fn print_host_warnings(
 }
 
 fn short_usage() -> &'static str {
-    "Usage: repo-observatory-remote <hosts [add|remove|doctor]|probe|fetch|sync|refresh|status|mcp> [OPTIONS]\nRun `repo-observatory-remote --help` for full usage."
+    "Usage: repo-observatory-remote <hosts [add|remove|doctor]|probe|fetch|sync|refresh|status|events|mcp> [OPTIONS]\nRun `repo-observatory-remote --help` for full usage."
 }
 
 fn full_help() -> String {
@@ -1039,11 +1214,12 @@ COMMANDS:
                                 Add or update a host/SSH alias in remote-config.json (atomic 0600 write)
   hosts remove <HOST>           Remove a host entry from remote-config.json
   hosts doctor                  Diagnose DNS, OS TLS trust, auth, and GraphQL/REST health per host
-  probe                         Run zero-write `git ls-remote` across targets to detect drifted remotes
+  probe                         Run zero-write `git ls-remote` across targets (including .gitmodules) to detect drift
   fetch                         Run explicit `git fetch --prune --no-auto-gc` (never mutates working tree or HEAD)
   sync                          Fetch read-only GitLab/GitHub MR/PR, unresolved threads, CI, commits, and releases
   refresh                       Combined probe + sync (with --min-age TTL, --smart adaptive TTL, and --fetch-drifted)
-  status                        Read cached remote-snapshot.json locally (zero network)
+  status                        Read cached remote-snapshot.json locally (zero network); pass --changes for transition log
+  events / changes              Read recorded snapshot state transitions from remote-events.json (zero network)
   mcp                           Run the JSON-RPC 2.0 MCP stdio server (stdout reserved for JSON-RPC)
 
 COMMON OPTIONS:
@@ -1068,9 +1244,14 @@ COMMAND-SPECIFIC OPTIONS:
   refresh   --smart                         Adaptive 3-tier TTL (hot=5m, warm=15m, cold=2h)
   refresh   --fetch-drifted                 Also run `git fetch --prune` on drifted repositories
   status    --drifted                       Show only drifted repositories
+  status    --submodules-drifted            Show only repositories with drifted remote submodules
   status    --open-mrs / --open-prs         Show only repositories with open merge/pull requests
   status    --unresolved                    Show only repositories with unresolved MR/PR discussions
   status    --current-branch-mr             Show only repositories with an open MR/PR on the current branch
-  status    --ci-failed                     Show only repositories whose default-branch CI failed"
+  status    --ci-failed                     Show only repositories whose default-branch CI failed
+  status    --changes                       Display snapshot transition events (alias for `events`)
+  events    --since <DURATION>              Filter events within e.g. 15m, 2h, 7d (max 30d)
+  events    --severity <info|warning|critical>  Filter events by minimum severity
+  events    --limit <1..200>                Maximum number of recent events to display (default 50)"
     )
 }

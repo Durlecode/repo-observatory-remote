@@ -14,11 +14,13 @@ use crate::contracts::{
 };
 use crate::discovery::{paths_equal, DiscoveredRepo, WorkspaceContext};
 use crate::error::AppError;
+use crate::events::RemoteEvent;
 use crate::forge::github::sync_github_batch;
 use crate::forge::gitlab::sync_gitlab_batch;
 use crate::forge::{build_http_client, ForgeCallError, ForgeSyncOutcome, ForgeTarget};
 use crate::git_remote::{fetch_repository, probe_repository, GitOpFailure};
 use crate::scheduler::HostScheduler;
+use crate::submodules::{probe_submodules_for_repo, SubmoduleRemoteCache};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,10 +42,13 @@ pub struct ProbeReport {
     pub probed: usize,
     pub drifted: usize,
     pub upstream_gone: usize,
+    pub submodules_drifted: usize,
     pub skipped_no_remote: usize,
     pub errors: usize,
     pub hosts: BTreeMap<String, HostHealth>,
     pub repositories: Vec<RepoRemoteSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_events: Vec<RemoteEvent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +83,8 @@ pub struct SyncReport {
     pub errors: usize,
     pub hosts: BTreeMap<String, HostHealth>,
     pub repositories: Vec<RepoRemoteSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_events: Vec<RemoteEvent>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -87,6 +94,7 @@ pub struct StatusFilter {
     pub only_ci_failed: bool,
     pub only_unresolved: bool,
     pub only_current_branch_mr: bool,
+    pub only_submodule_drifted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +106,7 @@ pub struct StatusReport {
     pub generated_at: Option<String>,
     pub total: usize,
     pub drifted: usize,
+    pub submodules_drifted: usize,
     pub open_requests_total: usize,
     pub unresolved_discussions_total: u64,
     pub current_branch_requests: usize,
@@ -158,13 +167,15 @@ pub async fn run_probe(
     persist: bool,
 ) -> Result<ProbeReport, AppError> {
     let scheduler = HostScheduler::new(config.clone());
+    let sub_cache = SubmoduleRemoteCache::new();
     let checked_at = now_iso();
     let mut set = JoinSet::new();
 
     for (idx, repo) in ctx.repositories.iter().cloned().enumerate() {
         let sched = scheduler.clone();
+        let sc = sub_cache.clone();
         set.spawn(async move {
-            let snap = probe_one(&repo, &sched).await;
+            let snap = probe_one(&repo, &sched, &sc).await;
             (idx, snap)
         });
     }
@@ -179,18 +190,22 @@ pub async fn run_probe(
     let repositories: Vec<RepoRemoteSnapshot> = ordered.into_iter().map(|(_, s)| s).collect();
 
     let hosts = scheduler.host_health_snapshot();
-    if persist {
-        let _ = merge_and_save_snapshot(
+    let new_events = if persist {
+        let (_, _, events) = merge_and_save_snapshot(
             &ctx.data_dir,
             &ctx.root,
             hosts.clone(),
             repositories.clone(),
         )?;
-    }
+        events
+    } else {
+        Vec::new()
+    };
 
     let mut probed = 0usize;
     let mut drifted = 0usize;
     let mut upstream_gone = 0usize;
+    let mut submodules_drifted = 0usize;
     let mut skipped_no_remote = 0usize;
     let mut errors = 0usize;
 
@@ -205,6 +220,7 @@ pub async fn run_probe(
             if p.upstream_gone {
                 upstream_gone += 1;
             }
+            submodules_drifted += p.submodules.iter().filter(|s| s.drifted).count();
         } else if repo.error.is_some() {
             errors += 1;
         }
@@ -217,14 +233,20 @@ pub async fn run_probe(
         probed,
         drifted,
         upstream_gone,
+        submodules_drifted,
         skipped_no_remote,
         errors,
         hosts,
         repositories,
+        new_events,
     })
 }
 
-async fn probe_one(repo: &DiscoveredRepo, scheduler: &HostScheduler) -> RepoRemoteSnapshot {
+async fn probe_one(
+    repo: &DiscoveredRepo,
+    scheduler: &HostScheduler,
+    sub_cache: &SubmoduleRemoteCache,
+) -> RepoRemoteSnapshot {
     let mut snap = base_snapshot(repo);
     let Some(host) = repo.remote_host.as_deref() else {
         return snap;
@@ -243,8 +265,9 @@ async fn probe_one(repo: &DiscoveredRepo, scheduler: &HostScheduler) -> RepoRemo
     drop(permit);
 
     match result {
-        Ok(info) => {
+        Ok(mut info) => {
             scheduler.record_success(host);
+            info.submodules = probe_submodules_for_repo(repo, scheduler, sub_cache).await;
             snap.probe = Some(info);
         }
         Err(GitOpFailure::HostConnectivity(msg)) => {
@@ -562,14 +585,17 @@ pub async fn run_sync(
     }
 
     let hosts = scheduler.host_health_snapshot();
-    if persist {
-        let _ = merge_and_save_snapshot(
+    let new_events = if persist {
+        let (_, _, events) = merge_and_save_snapshot(
             &ctx.data_dir,
             &ctx.root,
             hosts.clone(),
             repositories.clone(),
         )?;
-    }
+        events
+    } else {
+        Vec::new()
+    };
 
     let skipped_non_forge = repositories
         .iter()
@@ -609,6 +635,7 @@ pub async fn run_sync(
         errors,
         hosts,
         repositories,
+        new_events,
     })
 }
 
@@ -627,6 +654,7 @@ pub fn read_status(ctx: &WorkspaceContext, filter: &StatusFilter) -> StatusRepor
             generated_at: None,
             total: 0,
             drifted: 0,
+            submodules_drifted: 0,
             open_requests_total: 0,
             unresolved_discussions_total: 0,
             current_branch_requests: 0,
@@ -692,12 +720,26 @@ pub fn read_status(ctx: &WorkspaceContext, filter: &StatusFilter) -> StatusRepor
         {
             continue;
         }
+        if filter.only_submodule_drifted
+            && !entry
+                .probe
+                .as_ref()
+                .is_some_and(|p| p.submodules.iter().any(|s| s.drifted))
+        {
+            continue;
+        }
         repositories.push(entry);
     }
 
     let drifted = repositories
         .iter()
         .filter(|r| r.probe.as_ref().is_some_and(|p| p.drifted))
+        .count();
+    let submodules_drifted: usize = repositories
+        .iter()
+        .filter_map(|r| r.probe.as_ref())
+        .flat_map(|p| p.submodules.iter())
+        .filter(|s| s.drifted)
         .count();
     let open_requests_total: usize = repositories
         .iter()
@@ -740,6 +782,7 @@ pub fn read_status(ctx: &WorkspaceContext, filter: &StatusFilter) -> StatusRepor
         generated_at: Some(snapshot.generated_at),
         total: repositories.len(),
         drifted,
+        submodules_drifted,
         open_requests_total,
         unresolved_discussions_total,
         current_branch_requests,
@@ -844,7 +887,7 @@ pub fn classify_refresh_tier(
         if prev
             .probe
             .as_ref()
-            .is_some_and(|p| p.drifted || p.upstream_gone)
+            .is_some_and(|p| p.drifted || p.upstream_gone || p.submodules.iter().any(|s| s.drifted))
         {
             return RefreshTier::Warm;
         }
@@ -882,6 +925,8 @@ pub struct RefreshReport {
     pub sync: SyncReport,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fetch: Option<FetchReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_events: Vec<RemoteEvent>,
 }
 
 /// Parses a human duration such as `30s`, `10m`, `1h`, or bare seconds (`600`), capped at 24h.
@@ -1019,10 +1064,12 @@ pub async fn run_refresh(
             probed: 0,
             drifted: 0,
             upstream_gone: 0,
+            submodules_drifted: 0,
             skipped_no_remote: 0,
             errors: 0,
             hosts: BTreeMap::new(),
             repositories: Vec::new(),
+            new_events: Vec::new(),
         }
     } else {
         run_probe(&probe_ctx, config, persist).await?
@@ -1046,6 +1093,7 @@ pub async fn run_refresh(
             errors: 0,
             hosts: BTreeMap::new(),
             repositories: Vec::new(),
+            new_events: Vec::new(),
         }
     } else {
         run_sync(&sync_ctx, config, persist).await?
@@ -1095,6 +1143,9 @@ pub async fn run_refresh(
         RefreshPolicy::Smart => SMART_HOT_TTL.as_secs(),
     };
 
+    let mut new_events = probe.new_events.clone();
+    new_events.extend(sync.new_events.iter().cloned());
+
     Ok(RefreshReport {
         root: root_str,
         refreshed_at,
@@ -1108,6 +1159,7 @@ pub async fn run_refresh(
         probe,
         sync,
         fetch,
+        new_events,
     })
 }
 
@@ -1210,6 +1262,7 @@ mod tests {
                 drifted: true,
                 remote_branch_count: 1,
                 latest_tag: None,
+                submodules: Vec::new(),
             }),
             ..base_snapshot(&dummy_repo(false, false, Some("main")))
         };
