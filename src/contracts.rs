@@ -258,6 +258,10 @@ pub struct OpenMergeRequest {
     pub ci_status: CiState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unresolved_discussions: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_current_branch: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_agent_branch: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -333,4 +337,6 @@ pub struct HostSummary {
     pub auth_available: bool,
     pub auth_source: String,
     pub max_concurrency: usize,
+    #[serde(default)]
+    pub configured: bool,
 }

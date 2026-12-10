@@ -38,7 +38,17 @@ pub async fn sync_gitlab_batch(
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         match fetch_gitlab_graphql_chunk_with_retry(client, base, token, chunk).await {
-            Ok(mut chunk_map) => {
+            Ok((mut chunk_map, pending_discussions)) => {
+                if !pending_discussions.is_empty() {
+                    enrich_gitlab_unresolved_discussions(
+                        client,
+                        base,
+                        token,
+                        &pending_discussions,
+                        &mut chunk_map,
+                    )
+                    .await;
+                }
                 // For single-repo syncs, enrich with up to 5 commits via REST. Multi-repo batch
                 // syncs rely on GraphQL `tree { lastCommit }` to avoid N+1 rate-limit bursts.
                 if fetch_rest_history {
@@ -100,16 +110,24 @@ pub async fn sync_gitlab_batch(
     results
 }
 
+struct PendingMrDiscussion {
+    repository_id: String,
+    project_path: String,
+    mr_number: u64,
+}
+
+type GitLabChunkResult = (HashMap<String, ForgeSyncOutcome>, Vec<PendingMrDiscussion>);
+
 async fn fetch_gitlab_graphql_chunk_with_retry(
     client: &Client,
     api_base: &str,
     token: &SecretToken,
     chunk: &[ForgeTarget],
-) -> Result<HashMap<String, ForgeSyncOutcome>, ForgeCallError> {
+) -> Result<GitLabChunkResult, ForgeCallError> {
     let mut attempt = 0usize;
     loop {
         match fetch_gitlab_graphql_chunk(client, api_base, token, chunk).await {
-            Ok(map) => return Ok(map),
+            Ok(pair) => return Ok(pair),
             Err((ForgeCallError::RateLimit(_), retry_after))
                 if attempt < MAX_RATE_LIMIT_RETRIES =>
             {
@@ -127,7 +145,7 @@ async fn fetch_gitlab_graphql_chunk(
     api_base: &str,
     token: &SecretToken,
     chunk: &[ForgeTarget],
-) -> Result<HashMap<String, ForgeSyncOutcome>, (ForgeCallError, Option<Duration>)> {
+) -> Result<GitLabChunkResult, (ForgeCallError, Option<Duration>)> {
     let mut query = String::from("query {\n");
     for (idx, target) in chunk.iter().enumerate() {
         let escaped_path =
@@ -156,6 +174,7 @@ async fn fetch_gitlab_graphql_chunk(
         conflicts
         approved
         detailedMergeStatus
+        userDiscussionsCount
         updatedAt
         webUrl
         author {{ username }}
@@ -227,6 +246,7 @@ async fn fetch_gitlab_graphql_chunk(
     let data = data.expect("checked above");
     let now = now_iso();
     let mut out = HashMap::with_capacity(chunk.len());
+    let mut pending_discussions = Vec::new();
 
     for (idx, target) in chunk.iter().enumerate() {
         let alias = format!("p{idx}");
@@ -269,26 +289,62 @@ async fn fetch_gitlab_graphql_chunk(
             .map(|c| {
                 c.nodes
                     .into_iter()
-                    .map(|mr| OpenMergeRequest {
-                        number: mr.iid.parse::<u64>().unwrap_or(0),
-                        title: truncate_subject(&mr.title),
-                        source_branch: mr.source_branch,
-                        target_branch: mr.target_branch,
-                        author: mr.author.map(|a| a.username),
-                        draft: mr.draft,
-                        review_state: map_gitlab_review(
-                            mr.approved,
-                            mr.detailed_merge_status.as_deref(),
-                        ),
-                        has_conflicts: mr.conflicts,
-                        ci_status: mr
-                            .head_pipeline
-                            .as_ref()
-                            .map(|p| map_gitlab_ci(&p.status))
-                            .unwrap_or(CiState::None),
-                        unresolved_discussions: None,
-                        updated_at: mr.updated_at,
-                        url: mr.web_url,
+                    .map(|mr| {
+                        let number = mr.iid.parse::<u64>().unwrap_or(0);
+                        let is_current_branch = target
+                            .current_branch
+                            .as_deref()
+                            .is_some_and(|b| b == mr.source_branch);
+                        let is_agent_branch = mr.source_branch.starts_with("agent/");
+                        let unresolved_discussions = match mr.user_discussions_count {
+                            Some(0) => Some(0),
+                            Some(_) => {
+                                if number > 0 {
+                                    pending_discussions.push(PendingMrDiscussion {
+                                        repository_id: target.repository_id.clone(),
+                                        project_path: target.project_path.clone(),
+                                        mr_number: number,
+                                    });
+                                }
+                                None
+                            }
+                            None => {
+                                if mr.detailed_merge_status.as_deref().is_some_and(|s| {
+                                    s.eq_ignore_ascii_case("discussions_not_resolved")
+                                }) && number > 0
+                                {
+                                    pending_discussions.push(PendingMrDiscussion {
+                                        repository_id: target.repository_id.clone(),
+                                        project_path: target.project_path.clone(),
+                                        mr_number: number,
+                                    });
+                                }
+                                None
+                            }
+                        };
+                        OpenMergeRequest {
+                            number,
+                            title: truncate_subject(&mr.title),
+                            source_branch: mr.source_branch,
+                            target_branch: mr.target_branch,
+                            author: mr.author.map(|a| a.username),
+                            draft: mr.draft,
+                            review_state: map_gitlab_review(
+                                mr.approved,
+                                mr.detailed_merge_status.as_deref(),
+                            ),
+                            has_conflicts: mr.conflicts,
+                            ci_status: mr
+                                .head_pipeline
+                                .as_ref()
+                                .map(|p| map_gitlab_ci(&p.status))
+                                .unwrap_or(CiState::None),
+                            unresolved_discussions,
+                            is_current_branch,
+                            is_agent_branch,
+                            updated_at: mr.updated_at,
+                            url: mr.web_url,
+                        }
                     })
                     .collect()
             })
@@ -361,7 +417,95 @@ async fn fetch_gitlab_graphql_chunk(
         );
     }
 
-    Ok(out)
+    Ok((out, pending_discussions))
+}
+
+/// Fetches exact unresolved resolvable-discussion counts ONLY for open MRs that actually have
+/// discussions (`userDiscussionsCount > 0`), keeping the main 3-repo batch query well below
+/// GitLab.com's GraphQL complexity cap.
+async fn enrich_gitlab_unresolved_discussions(
+    client: &Client,
+    api_base: &str,
+    token: &SecretToken,
+    pending: &[PendingMrDiscussion],
+    outcomes: &mut HashMap<String, ForgeSyncOutcome>,
+) {
+    let url = format!("{api_base}/api/graphql");
+    for batch in pending.chunks(5) {
+        let mut query = String::from("query {\n");
+        for (idx, item) in batch.iter().enumerate() {
+            let path_q =
+                serde_json::to_string(&item.project_path).unwrap_or_else(|_| "\"\"".into());
+            let iid_q = serde_json::to_string(&item.mr_number.to_string())
+                .unwrap_or_else(|_| "\"\"".into());
+            query.push_str(&format!(
+                r#"  m{idx}: project(fullPath: {path_q}) {{
+    mergeRequest(iid: {iid_q}) {{
+      discussions(first: 50) {{
+        nodes {{
+          resolvable
+          resolved
+        }}
+      }}
+    }}
+  }}
+"#
+            ));
+        }
+        query.push('}');
+
+        let Ok(resp) = client
+            .post(&url)
+            .bearer_auth(token.expose())
+            .json(&json!({ "query": query }))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(body) = resp.json::<Value>().await else {
+            continue;
+        };
+        let Some(data) = body.get("data").and_then(Value::as_object) else {
+            continue;
+        };
+
+        for (idx, item) in batch.iter().enumerate() {
+            let alias = format!("m{idx}");
+            let Some(nodes) = data
+                .get(&alias)
+                .and_then(|p| p.get("mergeRequest"))
+                .and_then(|m| m.get("discussions"))
+                .and_then(|d| d.get("nodes"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            let unresolved = nodes
+                .iter()
+                .filter(|d| {
+                    d.get("resolvable")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        && !d.get("resolved").and_then(Value::as_bool).unwrap_or(false)
+                })
+                .count() as u64;
+            if let Some(ForgeSyncOutcome::Updated(ref mut info)) =
+                outcomes.get_mut(&item.repository_id)
+            {
+                if let Some(mr) = info
+                    .open_requests
+                    .iter_mut()
+                    .find(|m| m.number == item.mr_number)
+                {
+                    mr.unresolved_discussions = Some(unresolved);
+                }
+            }
+        }
+    }
 }
 
 async fn fetch_gitlab_commits_rest(
@@ -448,19 +592,35 @@ async fn sync_gitlab_project_rest(
             .await
             .unwrap_or_default()
             .into_iter()
-            .map(|mr| OpenMergeRequest {
-                number: mr.iid,
-                title: truncate_subject(&mr.title),
-                source_branch: mr.source_branch,
-                target_branch: mr.target_branch,
-                author: mr.author.map(|a| a.username),
-                draft: mr.draft.unwrap_or(false),
-                review_state: ReviewState::Unknown,
-                has_conflicts: mr.has_conflicts.unwrap_or(false),
-                ci_status: CiState::Unknown,
-                unresolved_discussions: None,
-                updated_at: mr.updated_at,
-                url: mr.web_url,
+            .map(|mr| {
+                let is_current_branch = target
+                    .current_branch
+                    .as_deref()
+                    .is_some_and(|b| b == mr.source_branch);
+                let is_agent_branch = mr.source_branch.starts_with("agent/");
+                let unresolved_discussions = if mr.blocking_discussions_resolved == Some(true)
+                    || mr.user_notes_count == Some(0)
+                {
+                    Some(0)
+                } else {
+                    None
+                };
+                OpenMergeRequest {
+                    number: mr.iid,
+                    title: truncate_subject(&mr.title),
+                    source_branch: mr.source_branch,
+                    target_branch: mr.target_branch,
+                    author: mr.author.map(|a| a.username),
+                    draft: mr.draft.unwrap_or(false),
+                    review_state: ReviewState::Unknown,
+                    has_conflicts: mr.has_conflicts.unwrap_or(false),
+                    ci_status: CiState::Unknown,
+                    unresolved_discussions,
+                    is_current_branch,
+                    is_agent_branch,
+                    updated_at: mr.updated_at,
+                    url: mr.web_url,
+                }
             })
             .collect(),
         _ => Vec::new(),
@@ -585,6 +745,7 @@ struct GlGqlMr {
     #[serde(default)]
     approved: bool,
     detailed_merge_status: Option<String>,
+    user_discussions_count: Option<u64>,
     updated_at: Option<String>,
     web_url: Option<String>,
     author: Option<GlAuthor>,
@@ -647,6 +808,8 @@ struct GlRestMr {
     target_branch: String,
     draft: Option<bool>,
     has_conflicts: Option<bool>,
+    blocking_discussions_resolved: Option<bool>,
+    user_notes_count: Option<u64>,
     updated_at: Option<String>,
     web_url: Option<String>,
     author: Option<GlAuthor>,

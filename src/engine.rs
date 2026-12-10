@@ -73,10 +73,20 @@ pub struct SyncReport {
     pub not_modified: usize,
     pub skipped_non_forge: usize,
     pub open_requests_total: usize,
+    pub unresolved_discussions_total: u64,
     pub ci_failed_total: usize,
     pub errors: usize,
     pub hosts: BTreeMap<String, HostHealth>,
     pub repositories: Vec<RepoRemoteSnapshot>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StatusFilter {
+    pub only_drifted: bool,
+    pub only_open_mrs: bool,
+    pub only_ci_failed: bool,
+    pub only_unresolved: bool,
+    pub only_current_branch_mr: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +99,9 @@ pub struct StatusReport {
     pub total: usize,
     pub drifted: usize,
     pub open_requests_total: usize,
+    pub unresolved_discussions_total: u64,
+    pub current_branch_requests: usize,
+    pub agent_branch_requests: usize,
     pub ci_failed_total: usize,
     pub hosts: BTreeMap<String, HostHealth>,
     pub repositories: Vec<RepoRemoteSnapshot>,
@@ -102,9 +115,14 @@ pub async fn list_hosts(ctx: &WorkspaceContext, config: &RemoteConfig) -> HostsR
 
     for repo in &ctx.repositories {
         match repo.remote_host.as_deref() {
-            Some(host) => *counts.entry(host.to_string()).or_insert(0) += 1,
+            Some(host) => *counts.entry(host.to_ascii_lowercase()).or_insert(0) += 1,
             None => without_remote += 1,
         }
+    }
+    for configured_host in config.hosts.keys() {
+        counts
+            .entry(configured_host.to_ascii_lowercase())
+            .or_insert(0);
     }
 
     let mut hosts = Vec::with_capacity(counts.len());
@@ -112,6 +130,7 @@ pub async fn list_hosts(ctx: &WorkspaceContext, config: &RemoteConfig) -> HostsR
         let resolved = scheduler.resolved_host(&host);
         let auth = auth_resolver.resolve(&host).await;
         let auth_available = resolved.provider == ForgeProvider::Git || auth.token.is_some();
+        let configured = config.hosts.keys().any(|k| k.eq_ignore_ascii_case(&host));
         hosts.push(HostSummary {
             host,
             provider: resolved.provider,
@@ -120,6 +139,7 @@ pub async fn list_hosts(ctx: &WorkspaceContext, config: &RemoteConfig) -> HostsR
             auth_available,
             auth_source: auth.source_label,
             max_concurrency: resolved.max_concurrency,
+            configured,
         });
     }
 
@@ -479,6 +499,7 @@ pub async fn run_sync(
                     repository_id: r.id.clone(),
                     project_path: r.project_path.clone().unwrap_or_default(),
                     default_branch_hint: r.git_meta.current_branch.clone(),
+                    current_branch: r.git_meta.current_branch.clone(),
                     previous_etag,
                 }
             })
@@ -559,6 +580,12 @@ pub async fn run_sync(
         .filter_map(|r| r.forge.as_ref())
         .map(|f| f.open_requests.len())
         .sum();
+    let unresolved_discussions_total: u64 = repositories
+        .iter()
+        .filter_map(|r| r.forge.as_ref())
+        .flat_map(|f| f.open_requests.iter())
+        .filter_map(|mr| mr.unresolved_discussions)
+        .sum();
     let ci_failed_total = repositories
         .iter()
         .filter(|r| {
@@ -577,6 +604,7 @@ pub async fn run_sync(
         not_modified,
         skipped_non_forge,
         open_requests_total,
+        unresolved_discussions_total,
         ci_failed_total,
         errors,
         hosts,
@@ -584,12 +612,7 @@ pub async fn run_sync(
     })
 }
 
-pub fn read_status(
-    ctx: &WorkspaceContext,
-    only_drifted: bool,
-    only_open_mrs: bool,
-    only_ci_failed: bool,
-) -> StatusReport {
+pub fn read_status(ctx: &WorkspaceContext, filter: &StatusFilter) -> StatusReport {
     let root_str = ctx.root.to_string_lossy().into_owned();
     let cached = load_snapshot(&ctx.data_dir).filter(|snap| {
         snap.root
@@ -605,6 +628,9 @@ pub fn read_status(
             total: 0,
             drifted: 0,
             open_requests_total: 0,
+            unresolved_discussions_total: 0,
+            current_branch_requests: 0,
+            agent_branch_requests: 0,
             ci_failed_total: 0,
             hosts: BTreeMap::new(),
             repositories: Vec::new(),
@@ -613,13 +639,26 @@ pub fn read_status(
 
     let mut repositories = Vec::new();
     for repo in &ctx.repositories {
-        let Some(entry) = snapshot.repositories.get(&repo.id) else {
+        let Some(cached_entry) = snapshot.repositories.get(&repo.id) else {
             continue;
         };
-        if only_drifted && !entry.probe.as_ref().is_some_and(|p| p.drifted) {
+        let mut entry = cached_entry.clone();
+        // Refresh branch correlation against live local HEAD so branch switches are reflected
+        // immediately even before the next network sync.
+        if let Some(ref mut forge) = entry.forge {
+            for mr in &mut forge.open_requests {
+                mr.is_current_branch = repo
+                    .git_meta
+                    .current_branch
+                    .as_deref()
+                    .is_some_and(|b| b == mr.source_branch);
+                mr.is_agent_branch = mr.source_branch.starts_with("agent/");
+            }
+        }
+        if filter.only_drifted && !entry.probe.as_ref().is_some_and(|p| p.drifted) {
             continue;
         }
-        if only_open_mrs
+        if filter.only_open_mrs
             && !entry
                 .forge
                 .as_ref()
@@ -627,7 +666,7 @@ pub fn read_status(
         {
             continue;
         }
-        if only_ci_failed
+        if filter.only_ci_failed
             && !entry
                 .forge
                 .as_ref()
@@ -636,7 +675,24 @@ pub fn read_status(
         {
             continue;
         }
-        repositories.push(entry.clone());
+        if filter.only_unresolved
+            && !entry.forge.as_ref().is_some_and(|f| {
+                f.open_requests
+                    .iter()
+                    .any(|mr| mr.unresolved_discussions.unwrap_or(0) > 0)
+            })
+        {
+            continue;
+        }
+        if filter.only_current_branch_mr
+            && !entry
+                .forge
+                .as_ref()
+                .is_some_and(|f| f.open_requests.iter().any(|mr| mr.is_current_branch))
+        {
+            continue;
+        }
+        repositories.push(entry);
     }
 
     let drifted = repositories
@@ -648,6 +704,26 @@ pub fn read_status(
         .filter_map(|r| r.forge.as_ref())
         .map(|f| f.open_requests.len())
         .sum();
+    let unresolved_discussions_total: u64 = repositories
+        .iter()
+        .filter_map(|r| r.forge.as_ref())
+        .flat_map(|f| f.open_requests.iter())
+        .filter_map(|mr| mr.unresolved_discussions)
+        .sum();
+    let current_branch_requests = repositories
+        .iter()
+        .filter(|r| {
+            r.forge
+                .as_ref()
+                .is_some_and(|f| f.open_requests.iter().any(|mr| mr.is_current_branch))
+        })
+        .count();
+    let agent_branch_requests = repositories
+        .iter()
+        .filter_map(|r| r.forge.as_ref())
+        .flat_map(|f| f.open_requests.iter())
+        .filter(|mr| mr.is_agent_branch)
+        .count();
     let ci_failed_total = repositories
         .iter()
         .filter(|r| {
@@ -665,10 +741,128 @@ pub fn read_status(
         total: repositories.len(),
         drifted,
         open_requests_total,
+        unresolved_discussions_total,
+        current_branch_requests,
+        agent_branch_requests,
         ci_failed_total,
         hosts: snapshot.hosts,
         repositories,
     }
+}
+
+pub const SMART_HOT_TTL: Duration = Duration::from_secs(5 * 60);
+pub const SMART_WARM_TTL: Duration = Duration::from_secs(15 * 60);
+pub const SMART_COLD_TTL: Duration = Duration::from_secs(2 * 3600);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshPolicy {
+    Fixed(Duration),
+    Smart,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum RefreshTier {
+    Hot,
+    Warm,
+    Cold,
+}
+
+impl RefreshTier {
+    pub fn ttl(self) -> Duration {
+        match self {
+            Self::Hot => SMART_HOT_TTL,
+            Self::Warm => SMART_WARM_TTL,
+            Self::Cold => SMART_COLD_TTL,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TierStats {
+    pub ttl_secs: u64,
+    pub total: usize,
+    pub probed: usize,
+    pub synced: usize,
+    pub skipped_fresh_probe: usize,
+    pub skipped_fresh_sync: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshTierSummary {
+    pub hot: TierStats,
+    pub warm: TierStats,
+    pub cold: TierStats,
+}
+
+impl RefreshTierSummary {
+    fn new() -> Self {
+        Self {
+            hot: TierStats {
+                ttl_secs: SMART_HOT_TTL.as_secs(),
+                ..TierStats::default()
+            },
+            warm: TierStats {
+                ttl_secs: SMART_WARM_TTL.as_secs(),
+                ..TierStats::default()
+            },
+            cold: TierStats {
+                ttl_secs: SMART_COLD_TTL.as_secs(),
+                ..TierStats::default()
+            },
+        }
+    }
+
+    fn slot_mut(&mut self, tier: RefreshTier) -> &mut TierStats {
+        match tier {
+            RefreshTier::Hot => &mut self.hot,
+            RefreshTier::Warm => &mut self.warm,
+            RefreshTier::Cold => &mut self.cold,
+        }
+    }
+}
+
+/// Classifies a repository into `Hot` (5m), `Warm` (15m), or `Cold` (2h) for `refresh --smart`.
+pub fn classify_refresh_tier(
+    repo: &DiscoveredRepo,
+    cached: Option<&RepoRemoteSnapshot>,
+) -> RefreshTier {
+    if repo.pinned || repo.in_any_group {
+        return RefreshTier::Hot;
+    }
+    if repo
+        .git_meta
+        .current_branch
+        .as_deref()
+        .is_some_and(|b| b.starts_with("agent/"))
+    {
+        return RefreshTier::Warm;
+    }
+    if let Some(prev) = cached {
+        if prev
+            .probe
+            .as_ref()
+            .is_some_and(|p| p.drifted || p.upstream_gone)
+        {
+            return RefreshTier::Warm;
+        }
+        if let Some(ref forge) = prev.forge {
+            if !forge.open_requests.is_empty() {
+                return RefreshTier::Warm;
+            }
+            if forge.default_branch_ci.as_ref().is_some_and(|ci| {
+                matches!(
+                    ci.status,
+                    CiState::Failed | CiState::Running | CiState::Pending
+                )
+            }) {
+                return RefreshTier::Warm;
+            }
+        }
+    }
+    RefreshTier::Cold
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -676,7 +870,10 @@ pub fn read_status(
 pub struct RefreshReport {
     pub root: String,
     pub refreshed_at: String,
+    pub smart: bool,
     pub min_age_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tiers: Option<RefreshTierSummary>,
     pub fetch_drifted: bool,
     pub total: usize,
     pub skipped_fresh_probe: usize,
@@ -734,13 +931,13 @@ fn is_timestamp_fresh(iso: Option<&str>, min_age: Duration, now: DateTime<Utc>) 
 }
 
 /// Combined one-shot refresh for interactive use or background schedulers (LaunchAgent / cron):
-/// 1. Runs zero-write `probe` on repositories whose cached probe is older than `min_age`;
-/// 2. Runs read-only forge `sync` on repositories whose cached forge data is older than `min_age`;
+/// 1. Runs zero-write `probe` on repositories whose cached probe is older than their effective TTL;
+/// 2. Runs read-only forge `sync` on repositories whose cached forge data is older than their TTL;
 /// 3. Optionally runs explicit `fetch --prune` on drifted repositories when `fetch_drifted` is true.
 pub async fn run_refresh(
     ctx: &WorkspaceContext,
     config: &RemoteConfig,
-    min_age: Duration,
+    policy: RefreshPolicy,
     fetch_drifted: bool,
     persist: bool,
 ) -> Result<RefreshReport, AppError> {
@@ -753,6 +950,8 @@ pub async fn run_refresh(
             .is_some_and(|stored| paths_equal(Path::new(stored), &ctx.root))
     });
 
+    let smart = matches!(policy, RefreshPolicy::Smart);
+    let mut tier_summary = smart.then(RefreshTierSummary::new);
     let mut probe_repos = Vec::new();
     let mut sync_repos = Vec::new();
     let mut skipped_fresh_probe = 0usize;
@@ -763,13 +962,31 @@ pub async fn run_refresh(
             .as_ref()
             .and_then(|snap| snap.repositories.get(&repo.id));
 
+        let (effective_ttl, tier) = match policy {
+            RefreshPolicy::Fixed(d) => (d, None),
+            RefreshPolicy::Smart => {
+                let t = classify_refresh_tier(repo, prev);
+                (t.ttl(), Some(t))
+            }
+        };
+        if let (Some(summary), Some(t)) = (tier_summary.as_mut(), tier) {
+            summary.slot_mut(t).total += 1;
+        }
+
+        let has_remote = repo.remote_host.is_some();
         let probe_ts = prev
             .and_then(|r| r.probe.as_ref())
             .map(|p| p.checked_at.as_str());
-        if is_timestamp_fresh(probe_ts, min_age, now_utc) {
+        if has_remote && is_timestamp_fresh(probe_ts, effective_ttl, now_utc) {
             skipped_fresh_probe += 1;
-        } else {
+            if let (Some(summary), Some(t)) = (tier_summary.as_mut(), tier) {
+                summary.slot_mut(t).skipped_fresh_probe += 1;
+            }
+        } else if has_remote {
             probe_repos.push(repo.clone());
+            if let (Some(summary), Some(t)) = (tier_summary.as_mut(), tier) {
+                summary.slot_mut(t).probed += 1;
+            }
         }
 
         let is_forge = matches!(repo.provider, ForgeProvider::GitLab | ForgeProvider::GitHub)
@@ -777,10 +994,16 @@ pub async fn run_refresh(
         let sync_ts = prev
             .and_then(|r| r.forge.as_ref())
             .map(|f| f.synced_at.as_str());
-        if is_forge && is_timestamp_fresh(sync_ts, min_age, now_utc) {
+        if is_forge && is_timestamp_fresh(sync_ts, effective_ttl, now_utc) {
             skipped_fresh_sync += 1;
+            if let (Some(summary), Some(t)) = (tier_summary.as_mut(), tier) {
+                summary.slot_mut(t).skipped_fresh_sync += 1;
+            }
         } else if is_forge {
             sync_repos.push(repo.clone());
+            if let (Some(summary), Some(t)) = (tier_summary.as_mut(), tier) {
+                summary.slot_mut(t).synced += 1;
+            }
         }
     }
 
@@ -818,6 +1041,7 @@ pub async fn run_refresh(
             not_modified: 0,
             skipped_non_forge: 0,
             open_requests_total: 0,
+            unresolved_discussions_total: 0,
             ci_failed_total: 0,
             errors: 0,
             hosts: BTreeMap::new(),
@@ -866,10 +1090,17 @@ pub async fn run_refresh(
         None
     };
 
+    let min_age_secs = match policy {
+        RefreshPolicy::Fixed(d) => d.as_secs(),
+        RefreshPolicy::Smart => SMART_HOT_TTL.as_secs(),
+    };
+
     Ok(RefreshReport {
         root: root_str,
         refreshed_at,
-        min_age_secs: min_age.as_secs(),
+        smart,
+        min_age_secs,
+        tiers: tier_summary,
         fetch_drifted,
         total: ctx.repositories.len(),
         skipped_fresh_probe,
@@ -914,5 +1145,117 @@ mod tests {
         );
         assert!(parse_duration_spec("48h").is_err());
         assert!(parse_duration_spec("abc").is_err());
+    }
+
+    #[test]
+    fn classifies_smart_refresh_tiers_correctly() {
+        use std::path::PathBuf;
+
+        use crate::contracts::{CiStatusInfo, ForgeInfo, OpenMergeRequest, ProbeInfo, ReviewState};
+        use crate::remote_url::LocalGitMeta;
+
+        fn dummy_repo(pinned: bool, in_any_group: bool, branch: Option<&str>) -> DiscoveredRepo {
+            DiscoveredRepo {
+                id: "0123456789abcdef0123".into(),
+                name: "demo".into(),
+                path: PathBuf::from("/tmp/demo"),
+                relative_path: "demo".into(),
+                pinned,
+                in_any_group,
+                git_meta: LocalGitMeta {
+                    current_branch: branch.map(String::from),
+                    ..LocalGitMeta::default()
+                },
+                remote_host: Some("gitlab.com".into()),
+                provider: ForgeProvider::GitLab,
+                api_url: Some("https://gitlab.com".into()),
+                project_path: Some("org/demo".into()),
+            }
+        }
+
+        // Pinned or grouped -> Hot (5m)
+        assert_eq!(
+            classify_refresh_tier(&dummy_repo(true, false, Some("main")), None),
+            RefreshTier::Hot
+        );
+        assert_eq!(
+            classify_refresh_tier(&dummy_repo(false, true, Some("main")), None),
+            RefreshTier::Hot
+        );
+
+        // Dormant repo on main without signals -> Cold (2h)
+        assert_eq!(
+            classify_refresh_tier(&dummy_repo(false, false, Some("main")), None),
+            RefreshTier::Cold
+        );
+
+        // Active agent/* branch -> Warm (15m)
+        assert_eq!(
+            classify_refresh_tier(&dummy_repo(false, false, Some("agent/feature")), None),
+            RefreshTier::Warm
+        );
+
+        // Drifted cached probe -> Warm
+        let drifted_snap = RepoRemoteSnapshot {
+            probe: Some(ProbeInfo {
+                checked_at: "2026-12-10T10:00:00Z".into(),
+                default_branch: Some("main".into()),
+                remote_head_sha: None,
+                local_tracking_sha: None,
+                current_branch: Some("main".into()),
+                current_upstream: None,
+                current_remote_sha: None,
+                current_local_tracking_sha: None,
+                upstream_gone: false,
+                drifted: true,
+                remote_branch_count: 1,
+                latest_tag: None,
+            }),
+            ..base_snapshot(&dummy_repo(false, false, Some("main")))
+        };
+        assert_eq!(
+            classify_refresh_tier(&dummy_repo(false, false, Some("main")), Some(&drifted_snap)),
+            RefreshTier::Warm
+        );
+
+        // Open MR/PR or failed CI -> Warm
+        let open_mr_snap = RepoRemoteSnapshot {
+            forge: Some(ForgeInfo {
+                synced_at: "2026-12-10T10:00:00Z".into(),
+                web_url: None,
+                default_branch: Some("main".into()),
+                open_requests: vec![OpenMergeRequest {
+                    number: 1,
+                    title: "feat".into(),
+                    source_branch: "feat".into(),
+                    target_branch: "main".into(),
+                    author: None,
+                    draft: false,
+                    review_state: ReviewState::Pending,
+                    has_conflicts: false,
+                    ci_status: CiState::Success,
+                    unresolved_discussions: Some(0),
+                    is_current_branch: false,
+                    is_agent_branch: false,
+                    updated_at: None,
+                    url: None,
+                }],
+                default_branch_ci: Some(CiStatusInfo {
+                    status: CiState::Success,
+                    sha: None,
+                    updated_at: None,
+                    url: None,
+                    failed_jobs: Vec::new(),
+                }),
+                latest_remote_commits: Vec::new(),
+                latest_release: None,
+                etag: None,
+            }),
+            ..base_snapshot(&dummy_repo(false, false, Some("main")))
+        };
+        assert_eq!(
+            classify_refresh_tier(&dummy_repo(false, false, Some("main")), Some(&open_mr_snap)),
+            RefreshTier::Warm
+        );
     }
 }

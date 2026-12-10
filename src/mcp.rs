@@ -7,7 +7,11 @@ use serde_json::{json, Map, Value};
 
 use crate::cache::load_remote_config;
 use crate::discovery::{discover_workspace, resolve_data_dir, TargetFilter};
-use crate::engine::{list_hosts, read_status, run_fetch, run_probe, run_refresh, run_sync};
+use crate::doctor::run_doctor;
+use crate::engine::{
+    list_hosts, read_status, run_fetch, run_probe, run_refresh, run_sync, RefreshPolicy,
+    StatusFilter,
+};
 use crate::error::{sanitize_message, AppError};
 
 const SERVER_NAME: &str = "repo-observatory-remote";
@@ -262,6 +266,7 @@ async fn handle_tool_call(
 
     let result = match name {
         "remote_hosts" => call_remote_hosts(args, data_dir_override).await,
+        "remote_doctor" => call_remote_doctor(args, data_dir_override).await,
         "remote_status" => call_remote_status(args, data_dir_override),
         "remote_probe" => call_remote_probe(args, data_dir_override).await,
         "remote_sync" => call_remote_sync(args, data_dir_override).await,
@@ -399,6 +404,17 @@ async fn call_remote_hosts(
     serde_json::to_value(report).map_err(|e| ToolExecError::Business(e.to_string()))
 }
 
+async fn call_remote_doctor(
+    args: &Map<String, Value>,
+    data_dir_override: Option<&Path>,
+) -> Result<Value, ToolExecError> {
+    let common = parse_common_args(args, &["root", "group", "host", "pinned"])?;
+    let data_dir = resolve_data_dir(data_dir_override)?;
+    let cfg = load_remote_config(&data_dir)?;
+    let report = run_doctor(&data_dir, common.root.as_deref(), &cfg, &common.filter).await?;
+    serde_json::to_value(report).map_err(|e| ToolExecError::Business(e.to_string()))
+}
+
 fn call_remote_status(
     args: &Map<String, Value>,
     data_dir_override: Option<&Path>,
@@ -414,11 +430,17 @@ fn call_remote_status(
             "onlyDrifted",
             "onlyOpenRequests",
             "onlyCiFailed",
+            "onlyUnresolved",
+            "onlyCurrentBranchMr",
         ],
     )?;
-    let only_drifted = optional_bool(args, "onlyDrifted")?.unwrap_or(false);
-    let only_open = optional_bool(args, "onlyOpenRequests")?.unwrap_or(false);
-    let only_ci_failed = optional_bool(args, "onlyCiFailed")?.unwrap_or(false);
+    let filter = StatusFilter {
+        only_drifted: optional_bool(args, "onlyDrifted")?.unwrap_or(false),
+        only_open_mrs: optional_bool(args, "onlyOpenRequests")?.unwrap_or(false),
+        only_ci_failed: optional_bool(args, "onlyCiFailed")?.unwrap_or(false),
+        only_unresolved: optional_bool(args, "onlyUnresolved")?.unwrap_or(false),
+        only_current_branch_mr: optional_bool(args, "onlyCurrentBranchMr")?.unwrap_or(false),
+    };
 
     let data_dir = resolve_data_dir(data_dir_override)?;
     let cfg = load_remote_config(&data_dir)?;
@@ -428,7 +450,7 @@ fn call_remote_status(
         &cfg,
         &common.filter,
     )?;
-    let report = read_status(&ctx, only_drifted, only_open, only_ci_failed);
+    let report = read_status(&ctx, &filter);
     serde_json::to_value(report).map_err(|e| ToolExecError::Business(e.to_string()))
 }
 
@@ -487,11 +509,23 @@ async fn call_remote_refresh(
             "host",
             "pinned",
             "minAgeSeconds",
+            "smart",
             "fetchDrifted",
             "persist",
         ],
     )?;
-    let min_age_secs = optional_u64(args, "minAgeSeconds", 86_400)?.unwrap_or(0);
+    let min_age_opt = optional_u64(args, "minAgeSeconds", 86_400)?;
+    let smart = optional_bool(args, "smart")?.unwrap_or(false);
+    if smart && min_age_opt.is_some_and(|v| v > 0) {
+        return Err(ToolExecError::InvalidParams(
+            "Cannot combine 'smart: true' with non-zero 'minAgeSeconds'".into(),
+        ));
+    }
+    let policy = if smart {
+        RefreshPolicy::Smart
+    } else {
+        RefreshPolicy::Fixed(Duration::from_secs(min_age_opt.unwrap_or(0)))
+    };
     let fetch_drifted = optional_bool(args, "fetchDrifted")?.unwrap_or(false);
     let persist = optional_bool(args, "persist")?.unwrap_or(true);
     let data_dir = resolve_data_dir(data_dir_override)?;
@@ -502,14 +536,7 @@ async fn call_remote_refresh(
         &cfg,
         &common.filter,
     )?;
-    let report = run_refresh(
-        &ctx,
-        &cfg,
-        Duration::from_secs(min_age_secs),
-        fetch_drifted,
-        persist,
-    )
-    .await?;
+    let report = run_refresh(&ctx, &cfg, policy, fetch_drifted, persist).await?;
     serde_json::to_value(report).map_err(|e| ToolExecError::Business(e.to_string()))
 }
 
@@ -608,8 +635,28 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "remote_doctor",
+            "description": "Diagnose remote host readiness end-to-end: DNS resolution, OS native TLS certificate validation, glab/gh/env authentication, and lightweight GitLab/GitHub GraphQL/REST smoke check with latency and actionable hints.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "root": { "type": "string", "maxLength": 512, "description": "Optional workspace root path override." },
+                    "group": { "type": "string", "maxLength": 128, "description": "Optional Repo Observatory group ID or name." },
+                    "host": { "type": "string", "maxLength": 256, "description": "Optional remote hostname or configured alias to diagnose (works even without a workspace root)." },
+                    "pinned": { "type": "boolean", "description": "Restrict to hosts used by pinned repositories." }
+                }
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            }
+        },
+        {
             "name": "remote_status",
-            "description": "Read the cached remote-snapshot.json locally (zero network) for drifted remotes, open GitLab MRs / GitHub PRs, CI status, and latest releases.",
+            "description": "Read the cached remote-snapshot.json locally (zero network) for drifted remotes, open GitLab MRs / GitHub PRs, unresolved review discussions, live current-branch / agent/* MR correlation, CI status, and latest releases.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -621,7 +668,9 @@ fn tool_definitions() -> Value {
                     "pinned": { "type": "boolean", "description": "Restrict to pinned repositories." },
                     "onlyDrifted": { "type": "boolean", "description": "Return only repositories whose remote moved ahead of local tracking refs." },
                     "onlyOpenRequests": { "type": "boolean", "description": "Return only repositories with open MRs or PRs." },
-                    "onlyCiFailed": { "type": "boolean", "description": "Return only repositories whose default-branch CI failed." }
+                    "onlyCiFailed": { "type": "boolean", "description": "Return only repositories whose default-branch CI failed." },
+                    "onlyUnresolved": { "type": "boolean", "description": "Return only repositories with unresolved MR/PR review discussions." },
+                    "onlyCurrentBranchMr": { "type": "boolean", "description": "Return only repositories with an open MR/PR matching the live local current branch." }
                 }
             },
             "annotations": {
@@ -677,7 +726,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "remote_refresh",
-            "description": "Combined one-shot probe + forge sync with optional freshness TTL (`minAgeSeconds`) to skip recently updated repositories, and optional explicit `fetchDrifted` (default false).",
+            "description": "Combined one-shot probe + forge sync with optional fixed freshness TTL (`minAgeSeconds`) or 3-tier adaptive TTL (`smart`: hot=5m, warm=15m, cold=2h), and optional explicit `fetchDrifted` (default false).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -688,6 +737,7 @@ fn tool_definitions() -> Value {
                     "host": { "type": "string", "maxLength": 256, "description": "Optional remote hostname filter." },
                     "pinned": { "type": "boolean", "description": "Restrict to pinned repositories." },
                     "minAgeSeconds": { "type": "integer", "minimum": 0, "maximum": 86400, "description": "Skip probe/sync for repositories refreshed within this many seconds (default 0)." },
+                    "smart": { "type": "boolean", "description": "Use 3-tier adaptive TTL (hot=5m pinned/grouped, warm=15m drifted/open MR/CI active/agent branch, cold=2h dormant). Cannot be combined with non-zero minAgeSeconds." },
                     "fetchDrifted": { "type": "boolean", "description": "Also run `git fetch --prune` on drifted repositories (default false)." },
                     "persist": { "type": "boolean", "description": "Persist results into remote-snapshot.json (default true)." }
                 }

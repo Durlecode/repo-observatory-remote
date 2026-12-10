@@ -8,7 +8,7 @@ use reqwest::Client;
 use crate::contracts::{ForgeInfo, ForgeProvider};
 use crate::error::AppError;
 
-pub const USER_AGENT: &str = "repo-observatory-remote/0.1.0";
+pub const USER_AGENT: &str = concat!("repo-observatory-remote/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone)]
 pub enum ForgeCallError {
@@ -31,6 +31,7 @@ pub struct ForgeTarget {
     pub repository_id: String,
     pub project_path: String,
     pub default_branch_hint: Option<String>,
+    pub current_branch: Option<String>,
     pub previous_etag: Option<String>,
 }
 
