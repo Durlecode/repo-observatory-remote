@@ -44,6 +44,7 @@ pub enum RemoteEventKind {
     UpstreamGone,
     SubmoduleDrifted,
     CiFailed,
+    CiFailureChanged,
     CiRecovered,
     MergeRequestOpened,
     MergeRequestClosed,
@@ -60,6 +61,7 @@ impl RemoteEventKind {
             Self::UpstreamGone => "upstreamGone",
             Self::SubmoduleDrifted => "submoduleDrifted",
             Self::CiFailed => "ciFailed",
+            Self::CiFailureChanged => "ciFailureChanged",
             Self::CiRecovered => "ciRecovered",
             Self::MergeRequestOpened => "mergeRequestOpened",
             Self::MergeRequestClosed => "mergeRequestClosed",
@@ -323,7 +325,53 @@ pub fn detect_transitions(
             let prev_status = prev_ci.map(|c| c.status);
             let next_status = next_ci.map(|c| c.status);
 
-            if next_status == Some(CiState::Failed)
+            let prev_jobs = normalize_job_set(prev_ci.map(|c| c.failed_jobs.as_slice()));
+            let next_jobs = normalize_job_set(next_ci.map(|c| c.failed_jobs.as_slice()));
+            let failure_jobs_changed = prev_status == Some(CiState::Failed)
+                && next_status == Some(CiState::Failed)
+                && !prev_jobs.is_empty()
+                && !next_jobs.is_empty()
+                && prev_jobs != next_jobs;
+
+            if failure_jobs_changed {
+                let branch = next_forge.default_branch.as_deref().unwrap_or("default");
+                let prev_set: HashSet<&str> = prev_jobs.iter().map(String::as_str).collect();
+                let next_set: HashSet<&str> = next_jobs.iter().map(String::as_str).collect();
+                let removed: Vec<&str> = prev_jobs
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|job| !next_set.contains(*job))
+                    .collect();
+                let added: Vec<&str> = next_jobs
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|job| !prev_set.contains(*job))
+                    .collect();
+                let mut parts = Vec::new();
+                if !removed.is_empty() {
+                    parts.push(format!("-{}", removed.join(", -")));
+                }
+                if !added.is_empty() {
+                    parts.push(format!("+{}", added.join(", +")));
+                }
+                events.push(make_event(
+                    detected_at,
+                    RemoteEventKind::CiFailureChanged,
+                    EventSeverity::Critical,
+                    next,
+                    format!(
+                        "Default-branch CI failure changed on {branch} ({})",
+                        parts.join(", ")
+                    ),
+                    Some(json!({
+                        "branch": branch,
+                        "sha": next_ci.and_then(|c| c.sha.clone()),
+                        "previousFailedJobs": prev_jobs,
+                        "failedJobs": next_jobs,
+                        "url": next_ci.and_then(|c| c.url.clone()),
+                    })),
+                ));
+            } else if next_status == Some(CiState::Failed)
                 && (prev_status != Some(CiState::Failed)
                     || (prev_ci.and_then(|c| c.sha.as_deref())
                         != next_ci.and_then(|c| c.sha.as_deref())
@@ -484,6 +532,21 @@ pub fn detect_transitions(
     }
 
     events
+}
+
+fn normalize_job_set(jobs: Option<&[String]>) -> Vec<String> {
+    let Some(jobs) = jobs else {
+        return Vec::new();
+    };
+    let mut normalized: Vec<String> = jobs
+        .iter()
+        .map(|job| job.trim())
+        .filter(|job| !job.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    normalized
 }
 
 fn make_event(
@@ -824,5 +887,62 @@ mod tests {
         let loaded = load_events_log(dir.path()).unwrap();
         assert_eq!(loaded.events.len(), MAX_STORED_EVENTS);
         assert_eq!(loaded.events[0].summary, "event #0");
+    }
+
+    #[test]
+    fn detects_ci_failure_job_set_shift_behind_steady_red_ci() {
+        let mut prev_repo = sample_repo("aaaaaaaaaaaaaaaaaaaa");
+        let prev_ci = prev_repo
+            .forge
+            .as_mut()
+            .unwrap()
+            .default_branch_ci
+            .as_mut()
+            .unwrap();
+        prev_ci.status = CiState::Failed;
+        prev_ci.failed_jobs = vec!["integration-postgres".into()];
+
+        let mut prev_snap =
+            RemoteSnapshot::empty(Some("/tmp/ws".into()), "2026-12-10T10:00:00Z".into());
+        prev_snap
+            .repositories
+            .insert("aaaaaaaaaaaaaaaaaaaa".into(), prev_repo);
+
+        // Same failed job set on same SHA emits no duplicate event.
+        let mut same_next = sample_repo("aaaaaaaaaaaaaaaaaaaa");
+        let same_ci = same_next
+            .forge
+            .as_mut()
+            .unwrap()
+            .default_branch_ci
+            .as_mut()
+            .unwrap();
+        same_ci.status = CiState::Failed;
+        same_ci.failed_jobs = vec!["integration-postgres".into()];
+        let same_events =
+            detect_transitions(Some(&prev_snap), &[same_next], "2026-12-10T10:05:00Z");
+        assert!(same_events.is_empty());
+
+        // Different failed job set while staying red emits `CiFailureChanged`.
+        let mut shifted_next = sample_repo("aaaaaaaaaaaaaaaaaaaa");
+        let shifted_ci = shifted_next
+            .forge
+            .as_mut()
+            .unwrap()
+            .default_branch_ci
+            .as_mut()
+            .unwrap();
+        shifted_ci.status = CiState::Failed;
+        shifted_ci.failed_jobs = vec!["typescript-check".into()];
+        let shifted_events =
+            detect_transitions(Some(&prev_snap), &[shifted_next], "2026-12-10T10:15:00Z");
+        assert_eq!(shifted_events.len(), 1);
+        assert_eq!(shifted_events[0].kind, RemoteEventKind::CiFailureChanged);
+        assert_eq!(shifted_events[0].severity, EventSeverity::Critical);
+        assert!(shifted_events[0].summary.contains("-integration-postgres"));
+        assert!(shifted_events[0].summary.contains("+typescript-check"));
+        let details = shifted_events[0].details.as_ref().unwrap();
+        assert_eq!(details["previousFailedJobs"], json!(["integration-postgres"]));
+        assert_eq!(details["failedJobs"], json!(["typescript-check"]));
     }
 }

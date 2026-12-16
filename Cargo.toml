@@ -1,6 +1,6 @@
 [package]
 name = "repo-observatory-remote"
-version = "0.3.0"
+version = "0.3.1"
 description = "Decoupled online companion for Repo Observatory: Git remote probing, targeted fetch, and read-only GitLab/GitHub forge intelligence"
 authors = ["Durlecode"]
 license = "MIT"
