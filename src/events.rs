@@ -942,7 +942,10 @@ mod tests {
         assert!(shifted_events[0].summary.contains("-integration-postgres"));
         assert!(shifted_events[0].summary.contains("+typescript-check"));
         let details = shifted_events[0].details.as_ref().unwrap();
-        assert_eq!(details["previousFailedJobs"], json!(["integration-postgres"]));
+        assert_eq!(
+            details["previousFailedJobs"],
+            json!(["integration-postgres"])
+        );
         assert_eq!(details["failedJobs"], json!(["typescript-check"]));
     }
 }
